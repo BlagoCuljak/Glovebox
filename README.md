@@ -97,6 +97,13 @@ Open `http://127.0.0.1:8090` (run `glovebox panel` for the password) and choose 
 - **Require my approval.** Tick this for sensitive services. Every connection then waits until you
   click Approve in Warpgate (`https://127.0.0.1:8888/@warpgate/admin`).
 
+The form checks each field while you type and says what is wrong before anything is sent:
+
+![The Add service form flags a name with capitals, a host with http://, a port out of range and a key pasted as a password](docs/img/panel-validation.png)
+
+If the server can't be reached, the panel says why and saves nothing, so you can correct the form
+and save again.
+
 The host-key check for a new SSH service:
 
 ![The panel asks you to compare the server's host-key fingerprint before trusting it](docs/img/panel-trust.png)
@@ -121,7 +128,7 @@ to enter in the panel.
 ## Security, checked by a hostile-agent test
 
 `tests/e2e.sh` makes these attempts inside the sandbox. CI runs it on every push and on every
-dependency update:
+dependency update, together with `tests/panel_ui.py`, which drives the panel in a browser:
 
 | Attempt | Result |
 |---|---|
@@ -172,7 +179,8 @@ dependency update:
   on this machine can read them.
 - **The model provider sees what the agent sees.** The agent can also send data out through
   anything on the allowlist, including the model API. Keep `egress/allowlist.txt` short.
-  After editing it, run `docker compose restart egress` in the Glovebox folder.
+  After editing it, run `./install.sh` again, or `docker compose restart egress` in the Glovebox
+  folder; the proxy reads the file only when it starts.
 - **Whoever controls your login controls Glovebox.** Anyone who can run `docker` as you, or read
   `.env`, controls the broker. The sandboxed agent can do neither. `glovebox` refuses to mount this
   folder or your home folder.
@@ -194,6 +202,7 @@ agent/                sandbox image: Claude Code, Codex, ssh, psql, git
 egress/allowlist.txt  domains the sandbox may reach
 openbao/bao.hcl       OpenBao config
 tests/e2e.sh          end-to-end and hostile-agent test
+tests/panel_ui.py     browser test of the panel
 .github/              CI (shellcheck, gitleaks, osv-scanner, e2e) and Dependabot
 docs/img/             README images; how-it-works.html is the GIF's source
 ```
