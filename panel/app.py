@@ -165,7 +165,29 @@ def targets():
         out.append({"id": t["id"], "name": t["name"], "kind": o["kind"], "where": where,
                     "approval": t["require_approval"], "description": t.get("description", ""),
                     "db": o.get("default_database_name")})
+    # A GitHub service is two Http targets: <name> for git and <name>.api for the API.
+    # Service names cannot contain a dot, so a .api target always belongs to one.
+    names = {t["name"] for t in out}
+    out = [t for t in out if not (t["name"].endswith(GITHUB_API) and t["name"][:-len(GITHUB_API)] in names)]
+    for t in out:
+        if t["kind"] == "Http" and t["name"] + GITHUB_API in names:
+            t["kind"] = "GitHub"
     return sorted(out, key=lambda x: x["name"])
+
+
+GITHUB_API = ".api"
+
+
+def github_targets(git_url, token):
+    """Warpgate target options for a GitHub service: git wants Basic auth with the token as the
+    password (user x-access-token, as GitHub Actions does); the REST and GraphQL API want a
+    Bearer token. Warpgate ignores any path in a target URL, so the API is a host of its own:
+    https://github.com -> https://api.github.com."""
+    scheme, host = git_url.rstrip("/").split("://", 1)
+    tls = {"mode": "Required" if scheme == "https" else "Disabled", "verify": scheme == "https"}
+    basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+    return ({"kind": "Http", "url": f"{scheme}://{host}", "tls": tls, "headers": {"Authorization": "Basic " + basic}},
+            {"kind": "Http", "url": f"{scheme}://api.{host}", "tls": tls, "headers": {"Authorization": "Bearer " + token}})
 
 
 def target_by_name(name):
@@ -207,6 +229,7 @@ const RULES={
  database:v=>/\s/.test(v)?'A database name cannot contain spaces.':'',
  url:v=>!/^https?:\/\//i.test(v)?'Start with https:// or http://.':/\s/.test(v)?'A URL cannot contain spaces.':
   /^https?:\/\/[^\/]+$|^https?:\/\/[^\/]+\//i.test(v)?'':'Add a host name after '+v.match(/^https?:\/\//i)[0]+'.',
+ gh_url:v=>/^https?:\/\/[A-Za-z0-9.-]+(:\d+)?\/?$/i.test(v)?'':'Enter only https:// and a host name, for example https://github.com.',
  header:v=>{const bad=v.replace(/[A-Za-z0-9-]/g,'');
   return bad?'Not allowed in a header name: '+list(bad)+'. Example: Authorization.':''},
  secret:(v,f)=>{const mode=f.dataset.secret||(f.kind&&f.kind.value==='ssh'?f.ssh_auth.value:'other');
@@ -268,7 +291,7 @@ INDEX = """{% extends "base" %}{% block body %}
 <table><tr><th>Name</th><th>Type</th><th>Target</th><th>Approval</th><th></th></tr>
 {% for t in targets %}<tr><td><b>{{t.name}}</b><div class="muted">{{t.description}}</div></td><td>{{t.kind}}</td><td><code>{{t.where}}</code></td>
 <td>{{ "every connection" if t.approval else "no" }}</td>
-<td><a href="/edit/{{t.name}}">Edit</a> · <a href="/rotate/{{t.name}}">Change secret</a>{% if t.kind == "Ssh" %} · <a href="/hostkey/{{t.name}}">Host key</a>{% endif %}
+<td>{% if t.kind != "GitHub" %}<a href="/edit/{{t.name}}">Edit</a> · {% endif %}<a href="/rotate/{{t.name}}">Change secret</a>{% if t.kind == "Ssh" %} · <a href="/hostkey/{{t.name}}">Host key</a>{% endif %}
 <form class="inline" method="post" action="/test/{{t.name}}"><input type="hidden" name="csrf" value="{{csrf}}"><button>Test</button></form>
 <form class="inline" method="post" action="/delete/{{t.name}}" onsubmit="return confirm('Delete {{t.name}} and its secret?')">
 <input type="hidden" name="csrf" value="{{csrf}}"><button class="danger">Delete</button></form></td></tr>
@@ -281,7 +304,7 @@ ADD = """{% extends "base" %}{% block body %}
 <label>Name (what the agent uses, e.g. <code>prod-db</code>). Lowercase letters, digits and dashes.</label>
 <input name="name" required maxlength="41" pattern="[a-z0-9][a-z0-9\\-]*" title="Lowercase letters, digits and dashes, starting with a letter or digit" autocapitalize="none" spellcheck="false" autofocus>
 <label>Type</label><select name="kind" id="kind" onchange="sw()">
-<option value="ssh">SSH server</option><option value="postgres">PostgreSQL</option><option value="http">HTTP API</option></select>
+<option value="ssh">SSH server</option><option value="postgres">PostgreSQL</option><option value="http">HTTP API</option><option value="github">GitHub</option></select>
 <label>Description (shown to you and the agent)</label><input name="description">
 <div id="f-hostport"><label>Host (name or IP address)</label><input name="host" data-req="1" autocapitalize="none" spellcheck="false">
 <label>Port</label><input name="port" inputmode="numeric" maxlength="5"></div>
@@ -293,6 +316,8 @@ ADD = """{% extends "base" %}{% block body %}
 <div id="f-http"><label>Base URL</label><input name="url" data-req="1" placeholder="https://api.example.com" autocapitalize="none" spellcheck="false">
 <label>Header name</label><input name="header" data-req="1" value="Authorization">
 <label>Header value prefix</label><input name="header_prefix" value="Bearer "></div>
+<div id="f-github"><label>GitHub address</label><input name="gh_url" data-req="1" value="https://github.com" autocapitalize="none" spellcheck="false">
+<p class="muted">Paste a GitHub token below. The agent can do everything this token allows: use a fine-grained token limited to the repositories and permissions it needs.</p></div>
 <label>Secret (password, private key or API token)</label><textarea name="secret" rows="4" required autocomplete="off"></textarea>
 <label><input type="checkbox" name="approval" style="width:auto"> Require my approval in Warpgate for every connection</label>
 <p><button class="primary">Save</button></p></form>
@@ -300,6 +325,7 @@ ADD = """{% extends "base" %}{% block body %}
 function sw(){const k=document.getElementById('kind').value;
 const show=(id,on)=>document.getElementById(id).style.display=on?'':'none';
 show('f-hostport',k!=='http');show('f-user',k!=='http');show('f-ssh',k==='ssh');show('f-pg',k==='postgres');show('f-http',k==='http');
+show('f-github',k==='github');if(k==='github'){show('f-hostport',0);show('f-user',0);}
 document.querySelector('[name=port]').placeholder=k==='ssh'?'22':'5432';
 document.querySelectorAll('[data-req]').forEach(e=>e.required=e.offsetParent!==null);
 const f=document.querySelector('form.card');if(f.validateAll)f.validateAll();}sw();
@@ -435,7 +461,7 @@ def add(request: Request, csrf: str = Form(...), name: str = Form(...), kind: st
         port: str = Form(""), username: str = Form(""), ssh_auth: str = Form("password"),
         database: str = Form(""), tls: str = Form("Required"), url: str = Form(""),
         header: str = Form("Authorization"), header_prefix: str = Form(""),
-        approval: str = Form(None)):
+        approval: str = Form(None), gh_url: str = Form("https://github.com")):
     check_csrf(request, csrf)
     if not NAME_RE.match(name):
         raise HTTPException(400, "name: lowercase letters, digits and dashes")
@@ -484,6 +510,21 @@ def add(request: Request, csrf: str = Form(...), name: str = Form(...), kind: st
             "kind": "Http", "url": url, "tls": {"mode": "Required" if url.startswith("https") else "Disabled",
                                                  "verify": url.startswith("https")},
             "headers": {header: header_prefix + secret}}})
+    elif kind == "github":
+        # Like HTTP API, the token is also copied into Warpgate's database (see the README).
+        gh_url = gh_url.strip()
+        if not re.fullmatch(r"https?://[A-Za-z0-9.-]+(:\d+)?/?", gh_url):
+            raise HTTPException(400, "Enter the GitHub address as https:// and a host name, for example https://github.com.")
+        if not secret or re.search(r"\s", secret):
+            raise HTTPException(400, "Paste the GitHub token, without spaces.")
+        kv_put(name, {"secret": secret, "kind": "github", "url": gh_url})
+        git_opt, api_opt = github_targets(gh_url, secret)
+        t = wgreq("POST", "/targets", json={**common, "options": git_opt})
+        try:
+            wgreq("POST", "/targets", json={**common, "name": name + GITHUB_API, "options": api_opt})
+        except HTTPException:
+            remove_target(t)
+            raise
     else:
         raise HTTPException(400, "unknown type")
     return RedirectResponse(after_add(name), 303)
@@ -536,6 +577,8 @@ def remove_target(t, forget_host=True):
                 wgreq("DELETE", f"/ssh/known-hosts/{kh['id']}", ok=(200, 204, 404))
         if o["auth"].get("kind") == "PublicKey" and o["auth"].get("key_id"):
             wgreq("DELETE", f"/ssh/own-keys/{o['auth']['key_id']}", ok=(200, 204, 404, 409))
+    for api in [a for a in wgreq("GET", "/targets") or [] if a["name"] == t["name"] + GITHUB_API]:
+        remove_target(api)   # the API half of a GitHub service
     kv_delete(t["name"])
 
 
@@ -573,6 +616,15 @@ def rotate(request: Request, name: str, csrf: str = Form(...), secret: str = For
     check_csrf(request, csrf)
     t = target_by_name(name)
     secret = secret.strip() + ("\n" if "PRIVATE KEY" in secret else "")
+    api = [a for a in wgreq("GET", "/targets") or [] if a["name"] == name + GITHUB_API]
+    if api:   # GitHub: both targets carry the token
+        cur = baoreq("GET", f"/{KV}/data/{PREFIX}/{name}")["data"]["data"]
+        kv_put(name, {**cur, "secret": secret})
+        for target, opt in zip((t, api[0]), github_targets(cur["url"], secret)):
+            req = to_request(target)
+            req["options"]["headers"] = opt["headers"]
+            wgreq("PUT", f"/targets/{target['id']}", json=req)
+        return RedirectResponse("/", 303)
     if t["options"]["kind"] == "Http":
         cur = baoreq("GET", f"/{KV}/data/{PREFIX}/{name}")["data"]["data"]
         kv_put(name, {**cur, "secret": secret})
@@ -706,8 +758,23 @@ def edit_http(t, req, f):
 EDITORS = {"Ssh": edit_ssh, "Postgres": edit_postgres, "Http": edit_http}
 
 
+def github_api_target(name):
+    """The API half of a GitHub service, or None for any other service."""
+    for t in wgreq("GET", "/targets") or []:
+        if t["name"] == name + GITHUB_API:
+            return t
+    return None
+
+
+def no_github_edit(name):
+    if github_api_target(name):
+        raise HTTPException(400, "A GitHub service has only an address and a token. Change the token with "
+                                 "Change secret. To change the address, delete the service and add it again.")
+
+
 @app.get("/edit/{name}")
 def edit_form(name: str):
+    no_github_edit(name)
     t = target_by_name(name)
     kind = t["options"]["kind"]
     if kind not in EDITORS:
@@ -721,6 +788,7 @@ def edit(request: Request, name: str, csrf: str = Form(...), description: str = 
          host: str = Form(""), port: str = Form(""), username: str = Form(""), database: str = Form(""),
          tls: str = Form("Required"), url: str = Form(""), header: str = Form("Authorization"),
          header_prefix: str = Form(""), approval: str = Form(None)):
+    no_github_edit(name)
     check_csrf(request, csrf)
     t = target_by_name(name)
     kind = t["options"]["kind"]
@@ -921,8 +989,37 @@ def test_ssh(t, seconds):
 TESTS = {"Ssh": test_ssh, "Postgres": test_postgres, "Http": test_http}
 
 
+def test_github(api, seconds):
+    """Ask the API who the token belongs to; that proves the address and the token together."""
+    o = api["options"]
+    with probe_ticket(api, False) as ticket:
+        try:
+            r = httpx.get(f"https://{WG_HOST}:8888/user", headers={"X-Warpgate-Ticket": ticket},
+                          verify=False, timeout=seconds, follow_redirects=False)
+        except httpx.TimeoutException:
+            return False, [f"No answer within {seconds} seconds from {o['url']}."]
+        except httpx.HTTPError as e:
+            return False, ["The test could not talk to Warpgate: " + type(e).__name__ + "."]
+    if r.status_code == 502 and r.text.startswith("Bad Gateway"):
+        return False, [f"Warpgate could not reach {o['url']}. The exact reason is in the Warpgate log: "
+                       "glovebox logs warpgate."]
+    if r.status_code in (401, 403):
+        return False, [f"{o['url']} was reached, but it refused the token (status {r.status_code}). "
+                       "Paste a valid token with Change secret."]
+    if r.status_code != 200:
+        return False, [f"{o['url']} answered with status {r.status_code}."]
+    try:
+        login = str(r.json().get("login", ""))[:60]
+    except ValueError:
+        login = ""
+    return True, [f"{o['url']} accepted the token" + (f", which belongs to {login}." if login else ".")]
+
+
 def run_test(t, seconds):
     try:
+        api = github_api_target(t["name"])
+        if api:
+            return test_github(api, seconds)
         return TESTS[t["options"]["kind"]](t, seconds)
     except HTTPException as e:
         return False, [f"The test could not run: {str(e.detail)[:200]}"]
@@ -973,6 +1070,10 @@ async def api_create_session(request: Request):
         t = by_name[name]
         out.append({"service": name, "kind": t["kind"], "db": t["db"], "description": t["description"],
                     "ticket_id": r["ticket"]["id"], "ticket": r["secret"]})
+        if t["kind"] == "GitHub":   # a second ticket, for the API target
+            r = wgreq("POST", "/tickets", json={"username": AGENT_USER, "target_name": name + GITHUB_API,
+                                               "expiry": expiry, "description": f"{sid} {body.get('label', '')}".strip()})
+            out[-1]["api_ticket"] = r["secret"]
     return JSONResponse({"session": sid, "expiry": expiry, "services": out})
 
 

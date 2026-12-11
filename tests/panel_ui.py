@@ -22,7 +22,7 @@ ENV = dict(line.split("=", 1) for line in (ROOT / ".env").read_text().splitlines
 PANEL = os.environ.get("PANEL") or "http://127.0.0.1:" + ENV.get("GLOVEBOX_PANEL_PORT", "8090")
 PASSWORD = os.environ.get("PANEL_PASSWORD") or ENV["PANEL_PASSWORD"]
 KEY = (ROOT / "demo/id_demo").read_text()
-NAMES = ["ui-ssh", "ui-key", "ui-pg", "ui-api", "ui-gone", "ui-slow", "ui-http", "ui-deny"]
+NAMES = ["ui-ssh", "ui-key", "ui-pg", "ui-api", "ui-gone", "ui-slow", "ui-http", "ui-deny", "ui-gh"]
 WG_PORT = ENV.get("GLOVEBOX_WARPGATE_PORT", "8888")
 failed = []
 
@@ -121,6 +121,18 @@ with sync_playwright() as p:
     typed("url", "api.example.com", "Start with https://", "url: no scheme")
     typed("url", "https://api.example.com", None, "url: https URL is accepted")
     typed("header", "X Api:Key", "Not allowed in a header name", "header: space and colon")
+    pg.select_option("[name=kind]", "github")
+    check("GitHub: hidden host, username, URL and header no longer block",
+          all(valid(f) for f in ("host", "username", "url", "header")))
+    check("GitHub: address defaults to https://github.com", pg.input_value("[name=gh_url]") == "https://github.com")
+    check("GitHub: the token field says the agent gets what the token allows",
+          "can do everything this token allows" in pg.inner_text("#f-github")
+          and "fine-grained token" in pg.inner_text("#f-github"), pg.inner_text("#f-github"))
+    typed("gh_url", "github.com", "Enter only https://", "GitHub address: no scheme")
+    typed("gh_url", "https://github.com/owner/repo", "Enter only https://", "GitHub address: a repository path")
+    typed("gh_url", "https://github.com", None, "GitHub address: https://github.com is accepted")
+    pg.select_option("[name=kind]", "ssh")
+    check("SSH again: the GitHub fields are hidden", not pg.is_visible("[name=gh_url]"))
 
     pg.goto(PANEL + "/add")
     pg.click("button.primary")
@@ -171,8 +183,17 @@ with sync_playwright() as p:
           "ui-pg is saved. Test: Warpgate logged in to the database at demo-pg:5432" in pg.inner_text("body"),
           pg.inner_text("body")[:300])
     add("ui-api", "http", "token-123", url="https://example.com")
+    add("ui-gh", "github", "fake-token-123", gh_url="http://demo-github")
     listed = services()
-    check("key, PostgreSQL and HTTP services are listed", {"ui-key", "ui-pg", "ui-api"} <= set(listed), str(listed))
+    check("key, PostgreSQL, HTTP and GitHub services are listed", {"ui-key", "ui-pg", "ui-api", "ui-gh"} <= set(listed), str(listed))
+    kinds = {s["name"]: s["kind"] for s in ctx.request.get(PANEL + "/api/services").json()}
+    check("GitHub: one service of type GitHub, its API half is not listed apart",
+          kinds.get("ui-gh") == "GitHub" and not any(n.startswith("ui-gh.") for n in kinds), str(kinds))
+    pg.goto(PANEL + "/rotate/ui-gh")
+    pg.fill("[name=secret]", "fake-token-456")
+    pg.click("button.primary")
+    pg.wait_for_load_state()
+    check("GitHub: change secret saved", pg.url.rstrip("/") == PANEL and "ui-gh" in pg.inner_text("body"), pg.url)
 
     pg.goto(PANEL + "/rotate/ui-ssh")
     check("change secret: asks for a password", "New password" in pg.inner_text("body"))
@@ -390,18 +411,27 @@ with sync_playwright() as p:
         ("port out of range", {"name": "ui-x", "port": "99999"}, "1 to 65535"),
         ("password as key", {"name": "ui-x", "ssh_auth": "key"}, "not a private key"),
         ("URL without scheme", {"name": "ui-x", "kind": "http", "url": "example.com"}, "https://"),
+        ("GitHub address with a path", {"name": "ui-x", "kind": "github", "gh_url": "https://github.com/a/b"},
+         "https:// and a host name"),
     ]:
         status, ctype, text = post(**form)
         check(f"server rejects: {what}", status == 400 and "text/html" in ctype and expect in text, f"{status} {text[-300:]}")
     check("rejected requests saved nothing", "ui-x" not in services())
 
     print("-- delete")
-    for n in ["ui-ssh", "ui-key", "ui-pg", "ui-api", "ui-http", "ui-deny"]:
+    for n in ["ui-ssh", "ui-key", "ui-pg", "ui-api", "ui-http", "ui-deny", "ui-gh"]:
         pg.goto(PANEL + "/")
         pg.locator(f"form[action='/delete/{n}'] button").click()
         pg.wait_for_load_state()
     left = [n for n in services() if n.startswith("ui-")]
     check("all ui-* services are gone", not left, str(left))
+    # Adding the same name again fails if the API half of the GitHub service was left behind.
+    add("ui-gh", "github", "fake-token-123", gh_url="http://demo-github")
+    check("GitHub: delete removed both halves, the name can be used again", "ui-gh" in services(),
+          pg.inner_text("body")[:300])
+    pg.goto(PANEL + "/")
+    pg.locator("form[action='/delete/ui-gh'] button").click()
+    pg.wait_for_load_state()
     check("no JavaScript errors on any page", not js_errors, "; ".join(js_errors)[:300])
 
     cleanup()

@@ -15,7 +15,7 @@
 #   glovebox panel                 print the web UI addresses and passwords
 #   glovebox up | down | status | logs [service]
 #   glovebox reload                apply changes to egress/allowlist.txt (restarts the proxy)
-#   glovebox demo                  start demo SSH (password + key) and PostgreSQL servers to try it
+#   glovebox demo                  start demo SSH (password + key), PostgreSQL and fake GitHub servers
 #   glovebox update                rebuild the sandbox image (newer Claude Code / Codex)
 #   glovebox init                  write a .glovebox file in this folder: the services its sessions get
 #   glovebox backup [FILE]         archive the secrets, services and .env (--encrypt, --with-logins,
@@ -325,6 +325,7 @@ cmd_run() {
 import json, os, re, sys
 d = json.loads(sys.argv[1]); out = sys.argv[2]
 ssh, pg, env = [], [], []
+fwd, next_port, github = [], 9801, None   # routes for the local forwarder (agent/forward.js)
 md = ["# Brokered services (glovebox)", "",
       "You are running in a sandbox. You can use the services below; a broker injects the",
       "credentials, so you never see them and must not try to obtain them. Connections are recorded.",
@@ -345,8 +346,32 @@ for s in d["services"]:
         md.append(f"- **{n}** (PostgreSQL){desc}: `psql service={n}` or libpq URL `postgresql:///?service={n}`.")
     elif k == "Http":
         env.append(f"{var}={t}")
-        md.append(f"- **{n}** (HTTP API){desc}: `curl -k -H \"X-Warpgate-Ticket: ${var}\" https://warpgate:8888/<path>` "
-                  "(the broker adds authentication).")
+        fwd.append({"port": next_port, "ticket": t})
+        md.append(f"- **{n}** (HTTP API){desc}: `curl http://127.0.0.1:{next_port}/<path>`, or any HTTP client with "
+                  f"base URL `http://127.0.0.1:{next_port}`. The broker adds authentication. "
+                  f"Also: `curl -k -H \"X-Warpgate-Ticket: ${var}\" https://warpgate:8888/<path>`.")
+        next_port += 1
+    elif k == "GitHub" and github:
+        md.append(f"- **{n}** (GitHub){desc}: not usable in this session; only one GitHub service per session "
+                  f"({github} is wired). Start with `glovebox --services {n},...` to use this one.")
+    elif k == "GitHub":
+        # git and gh talk to the local forwarder on github.localhost (port 80), which adds the
+        # tickets; Warpgate adds the token. gh treats github.localhost as a plain-HTTP GitHub with
+        # its API on api.github.localhost. git rewrites github.com remotes there, from the
+        # environment, so no git config file is changed.
+        github = n
+        fwd += [{"port": 80, "host": "github.localhost", "ticket": t, "strip_auth": True},
+                {"port": 80, "host": "api.github.localhost", "ticket": s["api_ticket"], "strip_auth": True}]
+        rewrites = ["https://github.com/", "git@github.com:", "ssh://git@github.com/"]
+        env += ["GH_HOST=github.localhost", "GH_TOKEN=held-by-the-broker", "GH_NO_UPDATE_NOTIFIER=1",
+                "GIT_TERMINAL_PROMPT=0", f"GIT_CONFIG_COUNT={len(rewrites)}"]
+        for i, old in enumerate(rewrites):
+            env += [f"GIT_CONFIG_KEY_{i}=url.http://github.localhost/.insteadOf", f"GIT_CONFIG_VALUE_{i}={old}"]
+        md.append(f"- **{n}** (GitHub){desc}: `git clone/fetch/pull/push` with the normal "
+                  "`https://github.com/OWNER/REPO.git` URL, and `gh` (`gh pr list`, `gh pr create`, `gh issue list`, "
+                  "`gh api ...`). The broker adds the token; you have none and must not look for one. "
+                  "git shows github.com remotes as `http://github.localhost/...`; that is the broker, leave it. "
+                  "Clone with `git clone https://github.com/...`, not `gh repo clone`, which would save the local address.")
 if not d["services"]:
     md.append("- (none in this session)")
 md += ["", f"Access expires at {d['expiry']} UTC."]
@@ -355,6 +380,8 @@ def w(name, lines):
     with open(p, "w") as f: f.write("\n".join(lines) + "\n")
     os.chmod(p, 0o644)
 w("ssh_config", ssh); w("pg_service.conf", pg); w("env", env); w("BROKER.md", md)
+if fwd:
+    w("forward.json", [json.dumps(fwd)])
 PY
 
   local n; n=$(python3 -c 'import json,sys; print(len(json.loads(sys.argv[1])["services"]))' "$resp")
@@ -790,6 +817,8 @@ Demo servers are running. Add them in the panel ($PANEL -> Add service):
   demo-ssh      SSH         host demo-ssh      port 2222  user demo    password demo-ssh-S3cret
   demo-ssh-key  SSH (key)   host demo-ssh-key  port 2222  user deploy  private key: contents of $GB_DIR/demo/id_demo
   demo-pg       PostgreSQL  host demo-pg       port 5432  user app     database app  TLS Disabled  password demo-pg-S3cret
+  demo-github   GitHub      GitHub address http://demo-github  token demo-github-T0ken
+                (a fake GitHub with one repository; in the sandbox: git clone https://github.com/demo/repo.git)
 MSG
     ;;
   down) session_egress_sweep all; compose --profile demo down ;;
@@ -803,6 +832,6 @@ MSG
   init) cmd_init ;;
   backup) shift; cmd_backup "$@" ;;
   restore) shift; cmd_restore "$@" ;;
-  help|-h|--help) sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//' ;;
+  help|-h|--help) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//' ;;
   *) die "unknown command $1 (see: glovebox help)" ;;
 esac
