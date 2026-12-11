@@ -11,6 +11,15 @@ if [ -d /broker ]; then
   mkdir -p ~/.codex
   # Tell both agents which services exist (Claude reads CLAUDE.md, Codex reads AGENTS.md).
   [ -f /broker/BROKER.md ] && cp /broker/BROKER.md ~/.claude/CLAUDE.md && cp /broker/BROKER.md ~/.codex/AGENTS.md
+  # The local forwarder gives HTTP services plain http://127.0.0.1 URLs and adds the ticket
+  # header itself, for tools that cannot (see agent/forward.js). It must not go to the proxy.
+  if [ -f /broker/forward.json ]; then
+    export NO_PROXY="${NO_PROXY:+$NO_PROXY,}localhost,127.0.0.1"
+    export no_proxy="$NO_PROXY"
+    rm -f /tmp/broker-forward.ready
+    node /usr/local/lib/broker-forward.js /broker/forward.json /tmp/broker-forward.ready >/tmp/broker-forward.log 2>&1 &
+    for _ in $(seq 50); do [ -e /tmp/broker-forward.ready ] && break; sleep 0.1; done
+  fi
 fi
 export SSH_ASKPASS=/usr/local/bin/broker-askpass SSH_ASKPASS_REQUIRE=force DISPLAY=none
 exec "$@"

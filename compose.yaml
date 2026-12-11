@@ -107,6 +107,9 @@ services:
       HTTP_PROXY: http://egress:3128
       NO_PROXY: warpgate
       NODE_USE_ENV_PROXY: "1"
+    extra_hosts:                   # served by the local forwarder for a GitHub service (agent/forward.js)
+      - github.localhost:127.0.0.1
+      - api.github.localhost:127.0.0.1
     volumes:
       - ${AGENTBOX_WORKDIR:-./.nowork}:/work
       - ${AGENTBOX_SESSION:-./.nosession}:/broker:ro
@@ -147,3 +150,13 @@ services:
       POSTGRES_PASSWORD: ${DEMO_PG_PASSWORD:-demo-pg-S3cret}
       POSTGRES_DB: app
     networks: [outside]
+
+  demo-github:                     # a stand-in for github.com and api.github.com, see the file
+    profiles: [demo]
+    build: ./tests/fake-github
+    image: ${COMPOSE_PROJECT_NAME:-glovebox}-demo-github
+    environment:
+      FAKE_GITHUB_TOKEN: ${DEMO_GITHUB_TOKEN:-demo-github-T0ken}
+    networks:
+      outside:
+        aliases: [demo-github, api.demo-github]

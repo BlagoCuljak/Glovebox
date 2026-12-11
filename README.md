@@ -20,7 +20,7 @@ Four parts do the work:
 
 ```
  sandbox container (non-root, no capabilities, no internet, only the project folder)
-   ssh build-box / scp / git / psql service=prod-db / curl + ticket
+   ssh build-box / scp / git / gh / psql service=prod-db / curl
         │  short-lived ticket only
         ▼
    Warpgate ── reads secret ──► OpenBao        (the sandbox can't reach OpenBao or the panel)
@@ -72,7 +72,8 @@ or "how many orders came in today in prod-db". The agent reads a generated `CLAU
 |---|---|
 | SSH | `ssh build-box 'cmd'`, `scp`, `rsync`, `git` over SSH |
 | PostgreSQL | `psql service=prod-db` |
-| HTTP API | `curl -k -H "X-Warpgate-Ticket: $WG_TICKET_BILLING" https://warpgate:8888/path` |
+| HTTP API | `curl http://127.0.0.1:9801/path`, or any HTTP client with that base URL |
+| GitHub | `git clone`, `git pull`, `git push` with `https://github.com/...` URLs; `gh pr list`, `gh api ...` |
 
 A sandbox session against the demo servers. The agent types no password and holds none:
 
@@ -86,10 +87,12 @@ Other commands: `glovebox list`, `glovebox panel` (addresses and passwords),
 `glovebox claude` mounts the folder you start it in as `/work`, read-write. The agent can read and
 edit the code, run it, and make local git commits, as in a normal session. These things differ:
 
-- **Push and pull.** `github.com` is not on the allowlist and the sandbox holds no git credentials,
-  so `git push` to GitHub fails. Push from your own terminal afterwards, or register a git server
-  as an SSH service.
-- **Tools.** The image has Node, git, ssh, scp, psql, curl and jq. Add whatever else your project
+- **Push and pull.** Add a **GitHub** service (see [Add a service](#add-a-service)), and
+  `git pull`, `git push` and `gh` work with the repository's usual `https://github.com/...` remote.
+  The repository's own git config is not changed. Without a GitHub service, `github.com` is not
+  reachable and push fails: push from your own terminal afterwards, or register a git server as an
+  SSH service.
+- **Tools.** The image has Node, git, gh, ssh, scp, psql, curl and jq. Add whatever else your project
   needs to `agent/Dockerfile` and run `glovebox update`.
 - **Packages.** Installs work from npm and PyPI. Other registries are blocked until you add them
   to `egress/allowlist.txt`.
@@ -112,7 +115,14 @@ Open `http://127.0.0.1:8090` (run `glovebox panel` for the password) and choose 
   on the server, and click **Trust**. Warpgate rejects unknown or changed host keys.
 - **PostgreSQL.** Enter the host, user, password and database, and choose a TLS mode.
 - **HTTP API.** Enter the base URL, a header name such as `Authorization`, a prefix such as
-  `Bearer `, and the token.
+  `Bearer `, and the token. Warpgate ignores any path in the base URL; the agent gives the path.
+- **GitHub.** Paste a GitHub token. **What the token can do is what the agent can do**, including
+  pushing code, merging pull requests and deleting branches. Use a
+  [fine-grained token](https://github.com/settings/personal-access-tokens/new) limited to the
+  repositories the agent needs, with only the permissions it needs (for example Contents and Pull
+  requests: read and write; Metadata: read). A classic token works too, but its scopes cover every
+  repository you can reach. Leave the address at `https://github.com`; change it only for a test
+  server. GitHub Enterprise Server is not supported.
 - **Require my approval.** Tick this for sensitive services. Every connection then waits until you
   click Approve in Warpgate (`https://127.0.0.1:8888/@warpgate/admin`).
 
@@ -141,8 +151,28 @@ Tickets are revoked when the agent exits. **Agent sessions → Revoke all** cuts
 glovebox demo
 ```
 
-This starts a password SSH server, a key-only SSH server and a PostgreSQL server, and prints what
-to enter in the panel.
+This starts a password SSH server, a key-only SSH server, a PostgreSQL server and a fake GitHub
+with one repository, and prints what to enter in the panel. No real GitHub token is needed.
+
+### How HTTP and GitHub services reach the broker
+
+Inside the sandbox, a small forwarder (`agent/forward.js`) listens on 127.0.0.1 only. For each
+HTTP service it opens a local port (9801, 9802, ...), adds the session's ticket header and passes
+the request to Warpgate, which adds the real token. Any HTTP client can then use a plain local URL;
+the generated `CLAUDE.md` lists the port of each service. `curl -k -H "X-Warpgate-Ticket: ..."
+https://warpgate:8888/path` still works as before.
+
+A GitHub service becomes two Warpgate targets: one for git on `github.com`, with the token sent as
+Basic auth (user `x-access-token`), and one for the REST and GraphQL API on `api.github.com`, with
+`Authorization: Bearer <token>`. In the sandbox:
+
+- The forwarder serves both on port 80, as `github.localhost` and `api.github.localhost`.
+- git rewrites `https://github.com/`, `git@github.com:` and `ssh://git@github.com/` to
+  `http://github.localhost/`, through `GIT_CONFIG_*` environment variables set per session, so
+  no git config file changes. `git remote -v` shows the rewritten address.
+- `gh` runs with `GH_HOST=github.localhost`. gh treats that host as a GitHub reached over plain
+  HTTP with its API on `api.github.localhost`, so its requests go to the forwarder. `GH_TOKEN`
+  holds a placeholder; the forwarder drops it and Warpgate adds the real token.
 
 ## Security, checked by a hostile-agent test
 
@@ -152,6 +182,10 @@ dependency update, together with `tests/panel_ui.py`, which drives the panel in 
 | Attempt | Result |
 |---|---|
 | Use SSH (password and key), scp, and PostgreSQL | works |
+| git clone, push and pull to `https://github.com/...`, and `gh`, against a fake GitHub | works |
+| Use an HTTP API through the local forwarder, without sending a ticket | works |
+| Use an HTTP API with a wrong ticket or none | 401 |
+| Find the GitHub token in env, files, git config, gh, or any process's arguments or environment | not present |
 | Find passwords or private keys in env, files, ssh config, or the session files | not present |
 | Reach OpenBao or the panel | name doesn't resolve (separate internal network) |
 | Reach the internet directly | no route |
@@ -176,7 +210,9 @@ dependency update, together with `tests/panel_ui.py`, which drives the panel in 
 2. **Give every service its own least-privilege account.** That means a read-only or limited
    database role with no superuser rights, and an SSH user without sudo. The broker hides the
    credential. It can't stop misuse of what that credential is allowed to do. With a superuser
-   role, the agent could read password hashes from `pg_shadow`.
+   role, the agent could read password hashes from `pg_shadow`. For GitHub, use a fine-grained
+   token limited to the repositories and permissions the agent needs; a token that can push to
+   every repository lets the agent push to every repository.
 
 ## Update
 
@@ -188,12 +224,17 @@ dependency update, together with `tests/panel_ui.py`, which drives the panel in 
 
 ## Limits
 
-- **HTTP tokens are also kept in Warpgate's database.** Warpgate doesn't resolve OpenBao
+- **HTTP and GitHub tokens are also kept in Warpgate's database.** Warpgate doesn't resolve OpenBao
   references in HTTP headers, so the panel stores the token in OpenBao and copies it into
   Warpgate's internal database. That database is on the backend network only. An API that echoes
   request headers would show the token to the agent, so don't register echo or debug endpoints.
-- **HTTP clients must send the ticket header.** `curl` works. Tools that can't add a header, such
-  as `gh`, don't yet.
+- **GitHub: one service per session, and only git and the API.** If you register several GitHub
+  services, a session uses the first; pick another with `--services`. Release uploads and downloads
+  that GitHub sends to other hosts (`uploads.github.com`, `codeload.github.com`,
+  `objects.githubusercontent.com`) don't work. The tests use a fake GitHub; they cover git,
+  `gh api`, `gh pr list` and `gh issue list`, but not `gh pr create`.
+- **The local forwarder is per session.** If the agent stops it, HTTP and GitHub services stop
+  working until the next `glovebox` run. It holds only the session's tickets.
 - **OpenBao unseals itself on startup.** The panel unseals it with the unseal key and root token
   kept in the `bao-init` volume. That's convenient on a workstation, but anyone with Docker access
   on this machine can read them.
@@ -218,11 +259,13 @@ install.sh            install, uninstall, purge
 glovebox              the CLI
 compose.yaml          services and networks
 panel/app.py          the web UI (FastAPI, one file)
-agent/                sandbox image: Claude Code, Codex, ssh, psql, git
+agent/                sandbox image: Claude Code, Codex, ssh, psql, git, gh
+agent/forward.js      local forwarder for HTTP and GitHub services
 egress/allowlist.txt  domains the sandbox may reach
 openbao/bao.hcl       OpenBao config
 tests/e2e.sh          end-to-end and hostile-agent test
 tests/panel_ui.py     browser test of the panel
+tests/fake-github/    a fake GitHub for the demo and the tests
 tests/devstack.sh     start a second, separate copy for development
 .github/              CI (shellcheck, gitleaks, osv-scanner, e2e) and Dependabot
 docs/img/             README images; how-it-works.html is the GIF's source
