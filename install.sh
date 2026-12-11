@@ -75,7 +75,7 @@ say "Building images (first time takes a few minutes)"
 docker compose -f "$GB_DIR/compose.yaml" build -q
 docker compose -f "$GB_DIR/compose.yaml" --profile agent build -q agent
 say "Starting OpenBao, Warpgate, panel and egress proxy"
-docker compose -f "$GB_DIR/compose.yaml" up -d 2>&1 | grep -vE '^ *(Container|Network|Volume) ' || true
+docker compose -f "$GB_DIR/compose.yaml" up -d 2>&1 | { grep -vE '^ *(Container|Network|Volume) ' || true; }
 PANEL_PASSWORD=$(sed -n 's/^PANEL_PASSWORD=//p' "$GB_DIR/.env")
 for i in $(seq 1 60); do
   curl -fs -o /dev/null -u "admin:$PANEL_PASSWORD" http://127.0.0.1:8090/api/services && break
