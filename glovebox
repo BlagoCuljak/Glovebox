@@ -9,9 +9,12 @@
 #       --no-services      no services at all
 #       --ttl MINUTES      ticket lifetime (default 240)
 #       --workdir DIR      folder to mount as /work (default: current folder)
+#       --allow PROFILE    also allow the sites in egress/profiles/PROFILE.txt (repeat, or a,b);
+#                          implies --no-services; with --services, add --i-understand-the-risk
 #   glovebox list                  list services
 #   glovebox panel                 print the web UI addresses and passwords
 #   glovebox up | down | status | logs [service]
+#   glovebox reload                apply changes to egress/allowlist.txt (restarts the proxy)
 #   glovebox demo                  start demo SSH (password + key) and PostgreSQL servers to try it
 #   glovebox update                rebuild the sandbox image (newer Claude Code / Codex)
 #   glovebox init                  write a .glovebox file in this folder: the services its sessions get
@@ -32,6 +35,7 @@ STATE_ROOT="${XDG_STATE_HOME:-$HOME/.local/state}/$PROJECT"
 compose() {
   local files=(-f "$GB_DIR/compose.yaml")
   [ -f "$GB_DIR/compose.local.yaml" ] && files+=(-f "$GB_DIR/compose.local.yaml")
+  [ -n "${GB_COMPOSE_EXTRA:-}" ] && files+=(-f "$GB_COMPOSE_EXTRA")   # a --allow session's network
   docker compose "${files[@]}" "$@"
 }
 panel_curl() { curl -fsS -u "admin:$(envval PANEL_PASSWORD)" "$@"; }
@@ -67,11 +71,177 @@ Warpgate (approvals, recordings, audit):
 MSG
 }
 
+# ---- per-session allowlists: glovebox --allow PROFILE ----
+# A session started with --allow gets its own squid proxy, which allows egress/allowlist.txt plus
+# the profiles, on its own internal Docker network. The sandbox joins only that network, not
+# agentnet, so other sessions cannot reach that proxy (or a relay the agent might run), and the
+# session cannot reach theirs. Sessions without --allow keep using the shared proxy as before.
+PROFILES_DIR="$GB_DIR/egress/profiles"
+
+profile_list() {
+  local f names=()
+  for f in "$PROFILES_DIR"/*.txt; do [ -e "$f" ] && names+=("$(basename "$f" .txt)"); done
+  echo "${names[*]:-none}"
+}
+
+# Print the domains of the profiles named in $1 (comma-separated), one per line.
+# Dies on an unknown profile or a line that is not a domain; call it once outside $(...) first.
+profile_domains() {
+  local name f bad names=()
+  IFS=, read -ra names <<<"$1"
+  for name in "${names[@]}"; do
+    case "$name" in ""|*[!A-Za-z0-9_-]*) die "bad profile name '$name'; available: $(profile_list)" ;; esac
+    f="$PROFILES_DIR/$name.txt"
+    [ -f "$f" ] || die "unknown allowlist profile '$name'; available: $(profile_list) (files in $PROFILES_DIR)"
+    bad=$(sed -e 's/#.*//' -e 's/[[:space:]]//g' "$f" | grep -v '^$' | grep -vE '^\.?[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$' | head -1 || true)
+    [ -z "$bad" ] || die "$f: '$bad' is not a domain name"
+    sed -e 's/#.*//' -e 's/[[:space:]]//g' "$f" | grep -v '^$' || true
+  done
+}
+
+# Docker network of this project, by its name in compose.yaml.
+project_net() {
+  docker network ls -q --filter "label=com.docker.compose.project=$PROJECT" --filter "label=com.docker.compose.network=$1" | head -1
+}
+project_container() {
+  docker ps -q --filter "label=com.docker.compose.project=$PROJECT" --filter "label=com.docker.compose.service=$1" | head -1
+}
+
+# Create the internal network $1 on the first free /28 in GLOVEBOX_SESSION_SUBNETS (.env),
+# skipping ranges used by other Docker networks or by routes on this machine. Docker refuses
+# overlapping networks, so two launchers racing for the same range just move on to the next.
+session_net_create() {
+  local net="$1" base used cands sub err=""; shift
+  base="$(envval GLOVEBOX_SESSION_SUBNETS || true)"; base="${base:-10.250.0.0/22}"
+  used=$( { docker network ls -q | xargs -r docker network inspect -f '{{range .IPAM.Config}}{{.Subnet}} {{end}}'
+            ip -4 route 2>/dev/null | awk '$1 ~ /\//{print $1}'; } 2>/dev/null || true)
+  cands=$(python3 - "$base" "$used" <<'PY'
+import ipaddress, sys
+try:
+    base = ipaddress.ip_network(sys.argv[1], strict=False)
+except ValueError:
+    sys.exit(0)
+used = []
+for w in sys.argv[2].split():
+    try:
+        n = ipaddress.ip_network(w, strict=False)
+    except ValueError:
+        continue
+    if n.version == 4:
+        used.append(n)
+if base.version == 4 and base.prefixlen <= 28:
+    for s in base.subnets(new_prefix=28):
+        if not any(s.overlaps(u) for u in used):
+            print(s)
+PY
+)
+  for sub in $cands; do
+    err=$(docker network create --internal --subnet "$sub" "$@" "$net" 2>&1 >/dev/null) && return 0
+  done
+  echo "glovebox: no free /28 for the session network in $base${err:+ ($err)}." >&2
+  echo "glovebox: set GLOVEBOX_SESSION_SUBNETS in $GB_DIR/.env to a free private range, e.g. 10.250.0.0/22" >&2
+  return 1
+}
+
+# Remove a session's proxy, network and files; also stops its sandbox if that is still running.
+session_egress_down() {
+  local sid="$1" net="$PROJECT-sess-$1" c svc
+  docker rm -f "$PROJECT-egress-$sid" >/dev/null 2>&1 || true
+  for c in $(docker network inspect -f '{{range .Containers}}{{.Name}} {{end}}' "$net" 2>/dev/null); do
+    svc=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.service"}}' "$c" 2>/dev/null || true)
+    if [ "$svc" = agent ]; then docker rm -f "$c" >/dev/null 2>&1 || true
+    else docker network disconnect -f "$net" "$c" >/dev/null 2>&1 || true; fi
+  done
+  docker network rm "$net" >/dev/null 2>&1 || true
+  rm -rf "${STATE_ROOT:?}/$sid.egress"
+}
+
+# Clean up after launchers that were killed (kill -9) before their trap ran; with "all", every
+# session of this project (for glovebox down).
+session_egress_sweep() {
+  local net sid pid
+  for net in $(docker network ls --filter "label=glovebox.project=$PROJECT" --format '{{.Name}}' 2>/dev/null); do
+    sid=$(docker network inspect -f '{{index .Labels "glovebox.session"}}' "$net" 2>/dev/null || true)
+    pid=$(docker network inspect -f '{{index .Labels "glovebox.pid"}}' "$net" 2>/dev/null || true)
+    [ -n "$sid" ] || continue
+    if [ "${1:-}" != all ] && [ -n "$pid" ] && [ -d "/proc/$pid" ]; then continue; fi
+    session_egress_down "$sid"
+    # What the killed launcher's own trap would have done: revoke tickets, remove the bundle.
+    panel_curl -X DELETE "$PANEL/api/sessions/$sid" >/dev/null 2>&1 || true
+    rm -rf "${STATE_ROOT:?}/$sid"
+  done
+}
+
+# Start the session's own proxy. $1 = session id, $2 = profiles, $3 = 1 if the session has services.
+# Writes the compose override that moves the sandbox onto the session network to $STATE_ROOT/$1.egress.
+# The override also gives it a home volume of its own, so that it cannot leave files (shell rc,
+# Claude settings and hooks) for the sessions that have services; you log in there once more.
+session_egress_up() {
+  local sid="$1" dir="$STATE_ROOT/$1.egress" net="$PROJECT-sess-$1" px="$PROJECT-egress-$1"
+  local labels=(--label "glovebox.project=$PROJECT" --label "glovebox.session=$sid" --label "glovebox.pid=$$")
+  local image outside wg
+  session_egress_sweep
+  mkdir -p "$dir" && chmod 755 "$dir"
+  { sed -e 's/#.*//' -e 's/[[:space:]]//g' "$GB_DIR/egress/allowlist.txt"; profile_domains "$2"; } \
+    | grep -v '^$' | sort -u >"$dir/allowlist.txt"
+  chmod 644 "$dir/allowlist.txt"
+  cat >"$dir/compose.yaml" <<EOF
+services:
+  agent:
+    networks: !override [glovebox_session]
+    volumes:
+      - agent-home-allow:/home/agent
+networks:
+  glovebox_session:
+    name: $net
+    external: true
+EOF
+  session_net_create "$net" "${labels[@]}" || return 1
+  image=$(docker inspect -f '{{.Image}}' "$(project_container egress)" 2>/dev/null || echo ubuntu/squid:latest)
+  outside=$(project_net outside); [ -n "$outside" ] || { echo "glovebox: network 'outside' not found" >&2; return 1; }
+  docker create --name "$px" "${labels[@]}" --network "$net" --network-alias egress \
+    --security-opt no-new-privileges:true --restart no \
+    -v "$GB_DIR/egress/squid.conf:/etc/squid/squid.conf:ro" -v "$dir/allowlist.txt:/etc/squid/allowlist.txt:ro" \
+    "$image" >/dev/null || return 1
+  docker network connect "$outside" "$px" && docker start "$px" >/dev/null || return 1
+  if [ "$3" = 1 ]; then   # only with --i-understand-the-risk: the sandbox also needs Warpgate
+    wg=$(project_container warpgate); [ -n "$wg" ] || { echo "glovebox: Warpgate is not running" >&2; return 1; }
+    docker network connect --alias warpgate "$net" "$wg" || return 1
+  fi
+  for _ in $(seq 1 50); do
+    docker exec "$px" bash -c 'exec 3<>/dev/tcp/127.0.0.1/3128' 2>/dev/null && return 0
+    sleep 0.2
+  done
+  echo "glovebox: the session proxy did not start; its log:" >&2
+  docker logs --tail 20 "$px" >&2 2>&1 || true
+  return 1
+}
+
+# The shared proxy reads allowlist.txt only when it starts. Restart it if the file (or squid.conf)
+# changed since then, so an edit applies without the user having to know that.
+egress_refresh() {
+  local c started newest
+  c=$(project_container egress); [ -n "$c" ] || return 0
+  started=$(date -d "$(docker inspect -f '{{.State.StartedAt}}' "$c" 2>/dev/null)" +%s 2>/dev/null) || return 0
+  newest=$(stat -c %Y "$GB_DIR/egress/allowlist.txt" "$GB_DIR/egress/squid.conf" 2>/dev/null | sort -n | tail -1) || return 0
+  if [ -n "$newest" ] && [ "$newest" -gt "$started" ]; then
+    echo "glovebox: egress/allowlist.txt changed; restarting the proxy (open connections of running sessions drop once)" >&2
+    docker restart "$c" >/dev/null
+    for _ in $(seq 1 50); do
+      docker exec "$c" bash -c 'exec 3<>/dev/tcp/127.0.0.1/3128' 2>/dev/null && return 0
+      sleep 0.2
+    done
+  fi
+}
+
 cmd_run() {
   local services="__all__" ttl=240 workdir="$PWD" ttl_cli=0
+  local allow="" services_given=0 risk=0 extra_sites=""
   while [ $# -gt 0 ]; do
     case "$1" in
-      --services) services="$2"; shift 2 ;;
+      --services) services="$2"; services_given=1; shift 2 ;;
+      --allow) allow="${allow:+$allow,}$2"; shift 2 ;;
+      --i-understand-the-risk) risk=1; shift ;;
       --no-services) services=""; shift ;;
       --ttl) ttl="$2"; ttl_cli=1; shift 2 ;;
       --workdir) workdir="$(cd "$2" && pwd)"; shift 2 ;;
@@ -87,6 +257,19 @@ cmd_run() {
   esac
   if [ -n "$(find "$workdir" -maxdepth 3 -name .env -print -quit 2>/dev/null)" ]; then
     echo "glovebox: note: $workdir contains .env files; the agent can read them." >&2
+  fi
+
+  if [ -n "$allow" ]; then
+    profile_domains "$allow" >/dev/null   # dies on an unknown profile
+    extra_sites=$(profile_domains "$allow" | sort -u | paste -sd, - | sed 's/,/, /g')
+    if [ "$services_given" = 1 ] && [ -n "$services" ] && [ "$risk" = 0 ]; then
+      die "refusing --allow together with --services.
+  --allow lets this session read more of the web, and any page it reads can carry instructions for
+  the agent. With your servers in the same session, such a page could make the agent read data
+  from them and send it to a site on the list. Run two sessions instead: one with --allow and no
+  services, one with services and the base allowlist. To do it anyway, add --i-understand-the-risk."
+    fi
+    [ "$services_given" = 1 ] || services=""   # --allow means --no-services unless said otherwise
   fi
 
   # .glovebox in the mounted folder: command-line options win over it, and it wins over "all".
@@ -115,15 +298,12 @@ cmd_run() {
     [ ! -f "$pf" ] || svc_why="$svc_why; $pf is ignored for services"
   fi
   if [ "$ttl_cli" = 0 ] && [ -n "$pf_ttl" ]; then ttl="$pf_ttl"; fi
+  [ -n "$allow" ] || egress_refresh
   if [ "$services" = "__all__" ]; then
     services=$(panel_curl "$PANEL/api/services" | python3 -c 'import sys,json; print(",".join(s["name"] for s in json.load(sys.stdin)))')
     svc_why="all services in the panel, the default"
   fi
-  if [ -n "$services" ]; then
-    echo "glovebox: services: ${services//,/, } ($svc_why)" >&2
-  else
-    echo "glovebox: services: none ($svc_why)" >&2
-  fi
+  if [ -n "$allow" ] && [ "$services_given" = 0 ]; then svc_why="--allow means no services"; fi
   local body resp sid sess
   body=$(python3 -c 'import json,sys; print(json.dumps({"services":[s for s in sys.argv[1].split(",") if s],"ttl_minutes":int(sys.argv[2]),"label":sys.argv[3]}))' \
     "$services" "$ttl" "$(basename "$workdir")")
@@ -135,6 +315,11 @@ cmd_run() {
   mkdir -p "$sess" && chmod 700 "$STATE_ROOT" && chmod 755 "$sess"
   # shellcheck disable=SC2064
   trap "panel_curl -X DELETE '$PANEL/api/sessions/$sid' >/dev/null 2>&1 || echo 'glovebox: could not revoke $sid; revoke it in the panel' >&2; rm -rf '$sess'" EXIT
+  if [ -n "$allow" ]; then
+    # Add the proxy cleanup in front of the trap above (sid is s-<hex>, safe inside its quotes).
+    eval "$(trap -p EXIT | sed "s/^trap -- '/trap -- 'session_egress_down $sid; /")"
+    session_egress_up "$sid" "$allow" "$([ -n "$services" ] && echo 1 || echo 0)" || die "could not start the session proxy"
+  fi
 
   python3 - "$resp" "$sess" <<'PY'
 import json, os, re, sys
@@ -174,11 +359,13 @@ PY
 
   local n; n=$(python3 -c 'import json,sys; print(len(json.loads(sys.argv[1])["services"]))' "$resp")
   echo "glovebox: sandbox session $sid with $n service(s), expires in ${ttl}m" >&2
+  echo "glovebox: services: $(python3 -c 'import json,sys; print(", ".join(s["service"] for s in json.loads(sys.argv[1])["services"]) or "none")' "$resp") ($svc_why); extra sites: ${extra_sites:-none}${allow:+ (--allow $allow)}" >&2
   local extra=()
   [ -d "$workdir/.git/hooks" ] && extra+=(-v "$workdir/.git/hooks:/work/.git/hooks:ro")
   # Read-only, so the agent can't edit it to widen what the next session gets.
   [ -f "$pf" ] && extra+=(-v "$pf:/work/.glovebox:ro")
   [ -t 0 ] || extra+=(-T)
+  [ -z "$allow" ] || export GB_COMPOSE_EXTRA="$STATE_ROOT/$sid.egress/compose.yaml"
   AGENTBOX_WORKDIR="$workdir" AGENTBOX_SESSION="$sess" \
     compose --profile agent run --rm --quiet-pull "${extra[@]}" agent "$@" 2> >(grep -vE '^ *(Container|Network|Volume) ' >&2)
 }
@@ -590,7 +777,7 @@ PY
 
 case "${1:-help}" in
   run) shift; cmd_run "$@" ;;
-  claude|codex|--services|--no-services|--ttl|--workdir) cmd_run "$@" ;;
+  claude|codex|--services|--no-services|--ttl|--workdir|--allow|--i-understand-the-risk) cmd_run "$@" ;;
   list) cmd_list ;;
   panel) cmd_panel ;;
   up) compose up -d ;;
@@ -605,13 +792,17 @@ Demo servers are running. Add them in the panel ($PANEL -> Add service):
   demo-pg       PostgreSQL  host demo-pg       port 5432  user app     database app  TLS Disabled  password demo-pg-S3cret
 MSG
     ;;
-  down) compose --profile demo down ;;
+  down) session_egress_sweep all; compose --profile demo down ;;
+  reload)
+    ensure_up
+    compose restart egress >/dev/null 2>&1 || die "could not restart the proxy; see: glovebox logs egress"
+    echo "glovebox: proxy restarted with the current egress/allowlist.txt. Profiles are read at the start of each --allow session." ;;
   status) compose ps ;;
   logs) shift; compose logs --tail 100 "$@" ;;
   update) compose --profile agent build --pull --no-cache agent ;;
   init) cmd_init ;;
   backup) shift; cmd_backup "$@" ;;
   restore) shift; cmd_restore "$@" ;;
-  help|-h|--help) sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//' ;;
+  help|-h|--help) sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//' ;;
   *) die "unknown command $1 (see: glovebox help)" ;;
 esac
