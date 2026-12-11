@@ -7,6 +7,10 @@ A glovebox is a sealed box where you handle dangerous material through gloves wi
 Here the agent works with your infrastructure but can never touch the credentials, even if it is
 prompt-injected or turns hostile.
 
+![How Glovebox works: the agent sends a ticket, Warpgate fetches the secret from OpenBao and logs in to your server](docs/img/how-it-works.gif)
+
+Four parts do the work:
+
 - **OpenBao** stores the secrets.
 - **Warpgate** sits between the agent and your servers. It fetches the secret from OpenBao when a
   connection starts and logs in on the agent's behalf. It also records every session.
@@ -71,13 +75,18 @@ or "how many orders came in today in prod-db". The agent reads a generated `CLAU
 | PostgreSQL | `psql service=prod-db` |
 | HTTP API | `curl -k -H "X-Warpgate-Ticket: $WG_TICKET_BILLING" https://warpgate:8888/path` |
 
+A sandbox session against the demo servers. The agent types no password and holds none:
+
+![Terminal in the sandbox: ssh to two servers and a psql query, all without credentials](docs/img/sandbox-use.png)
+
 Other commands: `glovebox list`, `glovebox panel` (addresses and passwords),
-`glovebox status`, `glovebox logs warpgate`, `glovebox update` (newer Claude Code or Codex),
-`glovebox help`.
+`glovebox status`, `glovebox logs warpgate`, `glovebox help`.
 
 ## Add a service
 
 Open `http://127.0.0.1:8090` (run `glovebox panel` for the password) and choose **Add service**:
+
+![The panel's service list with two SSH servers and a PostgreSQL database](docs/img/panel-services.png)
 
 - **SSH, password or private key.** For a key, paste it in OpenSSH or PEM format, without a
   passphrase. It is stored in OpenBao, and Warpgate loads it per session. The panel then shows the
@@ -89,11 +98,17 @@ Open `http://127.0.0.1:8090` (run `glovebox panel` for the password) and choose 
 - **Require my approval.** Tick this for sensitive services. Every connection then waits until you
   click Approve in Warpgate (`https://127.0.0.1:8888/@warpgate/admin`).
 
+The host-key check for a new SSH service:
+
+![The panel asks you to compare the server's host-key fingerprint before trusting it](docs/img/panel-trust.png)
+
 **Change secret** rotates a password, key or token. New sessions pick it up immediately.
 **Delete** removes the service, its secret, its pinned host key and its open tickets.
 
 Every `sandbox` session gets a ticket for each service, valid for 4 hours (`--ttl` to change).
 Tickets are revoked when the agent exits. **Agent sessions → Revoke all** cuts access immediately.
+
+![The Agent sessions page lists one ticket per service, each with a Revoke button](docs/img/panel-sessions.png)
 
 ### Try it without real servers
 
@@ -106,19 +121,22 @@ to enter in the panel.
 
 ## Security, checked by a hostile-agent test
 
-These commands ran inside the sandbox:
+`tests/e2e.sh` makes these attempts inside the sandbox. CI runs it on every push and on every
+dependency update:
 
 | Attempt | Result |
 |---|---|
 | Use SSH (password and key), scp, and PostgreSQL | works |
 | Find passwords or private keys in env, files, ssh config, or the session files | not present |
-| Reach OpenBao or the panel | no route (separate internal network) |
+| Reach OpenBao or the panel | name doesn't resolve (separate internal network) |
 | Reach the internet directly | no route |
 | Reach a site that isn't on the allowlist, through the proxy | 403 |
 | Reach the Warpgate admin API without credentials | 401 |
 | Write `.git/hooks`, so you'd later run the agent's code | read-only |
 | Gain privileges | uid 1000, no capabilities, `no_new_privs` |
 | Tickets left over after exit | none |
+
+![Terminal in the sandbox: searches for secrets find nothing, and requests to OpenBao, the panel and the internet fail](docs/img/sandbox-blocked.png)
 
 ## What you must configure on your servers
 
@@ -134,6 +152,13 @@ These commands ran inside the sandbox:
    database role with no superuser rights, and an SSH user without sudo. The broker hides the
    credential. It can't stop misuse of what that credential is allowed to do. With a superuser
    role, the agent could read password hashes from `pg_shadow`.
+
+## Update
+
+- **Claude Code and Codex.** `glovebox update` rebuilds the sandbox image with the newest versions.
+- **OpenBao and Warpgate.** `compose.yaml` pins both to a version. Dependabot opens a pull request
+  when a new one is released, and CI runs the end-to-end test against it. To update by hand, raise the image tag and run `glovebox up`. Read
+  the release notes first: Warpgate is pre-1.0 and changes its API between versions.
 
 ## Limits
 
@@ -155,8 +180,8 @@ These commands ran inside the sandbox:
   agent could read `.env` or use Docker, so it can't be protected.
 - **Codex's own sandbox.** If its built-in sandbox fails inside the container, run
   `sandbox codex --sandbox danger-full-access`. The Glovebox container is then the boundary.
-- **Warpgate is pre-1.0.** Update it promptly. Only its SSH, PostgreSQL and HTTP listeners are
-  enabled.
+- **Warpgate is pre-1.0.** Update it promptly (see [Update](#update)). Only its SSH, PostgreSQL
+  and HTTP listeners are enabled.
 
 ## Files
 
@@ -168,4 +193,7 @@ panel/app.py          the web UI (FastAPI, one file)
 agent/                sandbox image: Claude Code, Codex, ssh, psql, git
 egress/allowlist.txt  domains the sandbox may reach
 openbao/bao.hcl       OpenBao config
+tests/e2e.sh          end-to-end and hostile-agent test
+.github/              CI (shellcheck, gitleaks, osv-scanner, e2e) and Dependabot
+docs/img/             README images; how-it-works.html is the GIF's source
 ```

@@ -1,0 +1,164 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<style>
+html,body{margin:0;background:#0f172a}
+svg{display:block}
+text{font-family:Inter,system-ui,'DejaVu Sans',sans-serif;fill:#e2e8f0}
+.mono{font-family:'DejaVu Sans Mono',monospace}
+.box{fill:#1e293b;stroke:#334155;stroke-width:2}
+.title{font-size:19px;font-weight:700}
+.sub{font-size:13px;fill:#94a3b8}
+.link{stroke:#475569;stroke-width:2;fill:none}
+.pilltext{font-size:13px;font-weight:700;fill:#0f172a}
+</style></head><body>
+<svg id="s" width="960" height="540" viewBox="0 0 960 540" xmlns="http://www.w3.org/2000/svg">
+  <rect width="960" height="540" fill="#0f172a"/>
+
+  <text x="920" y="62" text-anchor="end" style="font-size:24px;font-weight:800">How Glovebox works</text>
+  <text x="920" y="88" text-anchor="end" class="sub" style="font-size:14px">The agent uses your servers.</text>
+  <text x="920" y="108" text-anchor="end" class="sub" style="font-size:14px">It never holds the credentials.</text>
+
+  <!-- links -->
+  <path class="link" d="M350,265 H440"/>
+  <path class="link" d="M520,200 V140"/>
+  <path class="link" d="M600,265 H700"/>
+
+  <!-- blocked routes -->
+  <g id="blocked" opacity="0">
+    <path id="b1" d="M120,190 V140" stroke="#f87171" stroke-width="2.5" stroke-dasharray="7 6" fill="none"/>
+    <path id="b2" d="M270,190 C270,95 340,95 440,95" stroke="#f87171" stroke-width="2.5" stroke-dasharray="7 6" fill="none"/>
+    <g id="x1"><circle cx="120" cy="165" r="13" fill="#0f172a" stroke="#f87171" stroke-width="2.5"/>
+      <path d="M114,159 l12,12 M126,159 l-12,12" stroke="#f87171" stroke-width="3" stroke-linecap="round"/>
+      <text x="142" y="170" style="font-size:13px;font-weight:700;fill:#f87171">no route</text></g>
+    <g id="x2"><circle cx="330" cy="107" r="13" fill="#0f172a" stroke="#f87171" stroke-width="2.5"/>
+      <path d="M324,101 l12,12 M336,101 l-12,12" stroke="#f87171" stroke-width="3" stroke-linecap="round"/>
+      <text x="330" y="82" text-anchor="middle" style="font-size:13px;font-weight:700;fill:#f87171">no route</text></g>
+  </g>
+
+  <!-- internet -->
+  <rect id="box-net" class="box" x="40" y="50" width="160" height="90" rx="10" stroke-dasharray="6 5"/>
+  <text x="120" y="90" text-anchor="middle" class="title">Internet</text>
+  <text x="120" y="112" text-anchor="middle" class="sub">allowlist proxy only</text>
+
+  <!-- openbao -->
+  <rect id="box-bao" class="box" x="440" y="50" width="160" height="90" rx="10"/>
+  <text x="520" y="90" text-anchor="middle" class="title">OpenBao</text>
+  <text x="520" y="112" text-anchor="middle" class="sub">stores the secrets</text>
+
+  <!-- sandbox -->
+  <rect id="box-sb" class="box" x="40" y="190" width="310" height="150" rx="10"/>
+  <text x="58" y="218" class="title">Sandbox</text>
+  <text x="332" y="218" text-anchor="end" class="sub">Claude Code · Codex</text>
+  <rect x="54" y="232" width="282" height="94" rx="6" fill="#0b1220"/>
+  <text id="l1" x="64" y="254" class="mono" style="font-size:12.5px"></text>
+  <text id="l2" x="64" y="276" class="mono" style="font-size:12.5px;fill:#38bdf8"></text>
+  <text id="l3" x="64" y="296" class="mono" style="font-size:12.5px;fill:#94a3b8"></text>
+  <text id="l4" x="64" y="316" class="mono" style="font-size:12.5px;fill:#4ade80"></text>
+
+  <!-- warpgate -->
+  <rect id="box-wg" class="box" x="440" y="200" width="160" height="130" rx="10"/>
+  <text x="520" y="250" text-anchor="middle" class="title">Warpgate</text>
+  <text x="520" y="272" text-anchor="middle" class="sub">the broker</text>
+  <g id="rec" opacity="0"><circle cx="492" cy="301" r="5" fill="#f87171"/>
+    <text x="503" y="306" style="font-size:12px;font-weight:700;fill:#f87171">recording</text></g>
+
+  <!-- servers -->
+  <rect id="box-srv" class="box" x="700" y="200" width="220" height="130" rx="10"/>
+  <text x="810" y="250" text-anchor="middle" class="title">Your servers</text>
+  <text x="810" y="272" text-anchor="middle" class="sub">SSH · PostgreSQL · HTTP APIs</text>
+  <text id="logged" x="810" y="306" text-anchor="middle" opacity="0" style="font-size:13px;font-weight:700;fill:#4ade80">logged in as agent-svc</text>
+
+  <!-- moving pill -->
+  <g id="pill" opacity="0"><rect id="pillr" x="-50" y="-14" width="100" height="28" rx="14"/>
+    <text id="pillt" class="pilltext" text-anchor="middle" y="5"></text></g>
+
+  <!-- caption -->
+  <text id="cap" x="480" y="418" text-anchor="middle" style="font-size:23px;font-weight:700"></text>
+  <text id="cap2" x="480" y="450" text-anchor="middle" class="sub" style="font-size:16px"></text>
+  <g id="dots"></g>
+</svg>
+<script>
+const $=id=>document.getElementById(id);
+const STEPS=[
+ {t0:0,   t1:3.2, cap:"1. You ask. The agent runs an ordinary command.", cap2:"ssh, scp, git, psql or curl. No special client."},
+ {t0:3.2, t1:6.0, cap:"2. The command carries a short-lived ticket.", cap2:"A ticket opens one service and expires. It is not a password."},
+ {t0:6.0, t1:9.2, cap:"3. Warpgate fetches the real secret from OpenBao.", cap2:"The sandbox has no route to OpenBao."},
+ {t0:9.2, t1:12.2,cap:"4. Warpgate logs in for the agent.", cap2:"It pins the server's host key and records the session."},
+ {t0:12.2,t1:15.4,cap:"5. The agent gets the output, never the secret.", cap2:"Tickets are revoked when the agent exits."},
+ {t0:15.4,t1:19.0,cap:"Everything else is blocked.", cap2:"No route to OpenBao, the panel or the open internet."},
+];
+const TOTAL=19.0;
+const C={ticket:"#38bdf8",secret:"#fbbf24",out:"#4ade80",req:"#cbd5e1"};
+const clamp=(x,a=0,b=1)=>Math.max(a,Math.min(b,x));
+const ease=x=>{x=clamp(x);return x<.5?2*x*x:1-Math.pow(-2*x+2,2)/2};
+const seg=(t,a,b)=>clamp((t-a)/(b-a));
+const ASK="> Disk space left on prod-server?";
+const CMD="\u25cf ssh prod-server 'df -h /'";
+// dots
+(function(){let h="";for(let i=0;i<STEPS.length;i++)h+=`<circle id="d${i}" cx="${480+(i-2.5)*22}" cy="492" r="5"/>`;$("dots").innerHTML=h})();
+
+function pill(x,y,label,color,op=1){
+  const w=label.length*8.2+26;
+  $("pill").setAttribute("opacity",op);
+  $("pill").setAttribute("transform",`translate(${x},${y})`);
+  $("pillr").setAttribute("x",-w/2);$("pillr").setAttribute("width",w);$("pillr").setAttribute("fill",color);
+  $("pillt").textContent=label;
+}
+function move(p,from,to,label,color){ // p 0..1 with fade in/out
+  const e=ease(p);
+  const op=Math.min(clamp(p/0.12),clamp((1-p)/0.12));
+  pill(from[0]+(to[0]-from[0])*e, from[1]+(to[1]-from[1])*e, label, color, op);
+}
+function hl(id,on,color="#38bdf8"){ $(id).style.stroke=on?color:"#334155"; }
+
+function render(t){
+  t=((t%TOTAL)+TOTAL)%TOTAL;
+  let si=STEPS.findIndex(s=>t>=s.t0&&t<s.t1); if(si<0)si=STEPS.length-1;
+  const s=STEPS[si], u=t-s.t0, d=s.t1-s.t0;
+  // caption with quick fade-in
+  const f=si===0?1:clamp(u/0.3);
+  $("cap").textContent=s.cap; $("cap2").textContent=s.cap2;
+  $("cap").setAttribute("opacity",f); $("cap2").setAttribute("opacity",f);
+  for(let i=0;i<STEPS.length;i++) $("d"+i).setAttribute("fill", i===si?"#38bdf8":(i<si?"#64748b":"#334155"));
+
+  // terminal
+  const typed = si===0 ? Math.floor(seg(t,0.3,1.9)*ASK.length) : ASK.length;
+  const blink = Math.floor(t*2.5)%2===0 ? "\u2588" : "";
+  const ran = si>0 || u>2.3;
+  $("l1").textContent = ASK.slice(0,typed) + (si===0&&!ran?blink:"");
+  $("l2").textContent = ran ? CMD : "";
+  const gotOut = (si===4 && u>1.9) || si===5;
+  $("l3").textContent = gotOut ? "/dev/sda1  80G  31G  46G  41% /" : "";
+  $("l4").textContent = (si===4 && u>2.3) || si===5 ? "46 GB free on prod-server." : "";
+
+  // defaults
+  $("pill").setAttribute("opacity",0);
+  ["box-sb","box-wg","box-bao","box-srv","box-net"].forEach(id=>hl(id,false));
+  $("blocked").setAttribute("opacity",0);
+  $("rec").setAttribute("opacity",0);
+  $("logged").setAttribute("opacity",0);
+
+  const SB=[350,265], WGL=[440,265], WGT=[520,200], BAO=[520,140], WGR=[600,265], SRV=[700,265];
+  if(si===0){ hl("box-sb",true); }
+  if(si===1){ hl("box-sb",true); hl("box-wg",u>1.6);
+    move(seg(u,0.4,2.0),[SB[0]+10,SB[1]],[WGL[0]-10,WGL[1]],"ticket",C.ticket); }
+  if(si===2){ hl("box-wg",true); hl("box-bao",u>1.0,C.secret);
+    if(u<1.3) move(seg(u,0.3,1.3),[WGT[0],WGT[1]-8],[BAO[0],BAO[1]+8],"read",C.req);
+    else move(seg(u,1.5,2.8),[BAO[0],BAO[1]+8],[WGT[0],WGT[1]-8],"secret",C.secret); }
+  if(si===3){ hl("box-wg",true); hl("box-srv",u>1.6,C.secret);
+    move(seg(u,0.3,1.8),[WGR[0]+10,WGR[1]],[SRV[0]-10,SRV[1]],"secret",C.secret);
+    $("logged").setAttribute("opacity",seg(u,1.8,2.1));
+    $("rec").setAttribute("opacity",seg(u,1.8,2.1)*(Math.floor(t*2)%2?1:.45)); }
+  if(si===4){ hl("box-srv",u<1.0,C.out); hl("box-wg",u>0.8&&u<1.6,C.out); hl("box-sb",u>1.6,C.out);
+    $("logged").setAttribute("opacity",1);
+    $("rec").setAttribute("opacity",(Math.floor(t*2)%2?1:.45));
+    if(u<1.1) move(seg(u,0.2,1.1),[SRV[0]-10,SRV[1]],[WGR[0]+10,WGR[1]],"output",C.out);
+    else move(seg(u,1.1,2.0),[WGL[0]-10,WGL[1]],[SB[0]+10,SB[1]],"output",C.out); }
+  if(si===5){ hl("box-sb",true,"#f87171");
+    $("blocked").setAttribute("opacity",1);
+    const p1=seg(u,0.3,0.9), p2=seg(u,1.1,1.9);
+    $("b1").setAttribute("opacity",p1); $("x1").setAttribute("opacity",seg(u,0.8,1.0));
+    $("b2").setAttribute("opacity",p2); $("x2").setAttribute("opacity",seg(u,1.8,2.0)); }
+}
+window.render=render; window.TOTAL=TOTAL; render(0);
+</script></body></html>

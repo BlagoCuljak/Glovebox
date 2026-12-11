@@ -1,0 +1,7 @@
+[extend]
+useDefault = true
+
+[allowlist]
+description = "curl -u with the panel password read from .env at run time, not a literal"
+regexTarget = "line"
+regexes = ['''-u "admin:\$''']

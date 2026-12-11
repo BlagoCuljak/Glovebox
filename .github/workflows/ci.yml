@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 5 * * 1"   # weekly, so new advisories surface without a push
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: shellcheck
+        run: shellcheck install.sh glovebox agent/*.sh tests/*.sh
+      - name: Python syntax
+        run: python3 -m py_compile panel/app.py
+      - name: Compose file
+        run: |
+          printf 'WARPGATE_ADMIN_PASSWORD=x\nWARPGATE_ADMIN_TOKEN=x\nPANEL_PASSWORD=x\n' > .env
+          docker compose --profile agent --profile demo config -q
+
+  secrets:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # gitleaks scans the whole history
+      - name: gitleaks
+        run: docker run --rm -v "$PWD:/repo" ghcr.io/gitleaks/gitleaks:latest git /repo --config /repo/.gitleaks.toml --redact --verbose
+
+  dependencies:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: osv-scanner
+        run: docker run --rm -v "$PWD:/src" ghcr.io/google/osv-scanner:latest scan source --recursive /src
+
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install
+        run: ./install.sh
+      - name: End-to-end and hostile-agent test
+        run: tests/e2e.sh
+      - name: Logs
+        if: failure()
+        run: docker compose --profile demo logs --tail 200

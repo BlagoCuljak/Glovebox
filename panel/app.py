@@ -178,7 +178,7 @@ def to_request(t):
 
 
 # ---------------------------------------------------------------- templates
-BASE = """<!doctype html><html><head><meta charset="utf-8"><title>agent-broker</title>
+BASE = """<!doctype html><html><head><meta charset="utf-8"><title>Glovebox</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
 body{font:15px/1.5 system-ui,sans-serif;max-width:1000px;margin:2rem auto;padding:0 1rem;color:#1d1d1f;background:#fafafa}
@@ -260,7 +260,7 @@ ROTATE = """{% extends "base" %}{% block body %}
 
 SESSIONS = """{% extends "base" %}{% block body %}
 <h1>Agent sessions</h1>
-<p class="muted">Start agents with <code>agentbox --services a,b -- claude</code>. Each session gets one ticket per service; they expire on their own and are revoked when the agent exits.</p>
+<p class="muted">Start agents with <code>sandbox claude</code> or <code>sandbox --services a,b claude</code>. Each session gets one ticket per service; they expire on their own and are revoked when the agent exits.</p>
 <form method="post" action="/revoke-all" onsubmit="return confirm('Revoke every agent ticket?')"><input type="hidden" name="csrf" value="{{csrf}}">
 <button class="danger">Revoke all agent access now</button></form>
 <table><tr><th>Session</th><th>Service</th><th>Created</th><th>Expires</th><th></th></tr>

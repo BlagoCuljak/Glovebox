@@ -1,0 +1,24 @@
+version: 2
+updates:
+  # OpenBao, Warpgate and the other images in compose.yaml
+  - package-ecosystem: docker-compose
+    directory: /
+    schedule:
+      interval: weekly
+  # Base images of the panel and the sandbox
+  - package-ecosystem: docker
+    directories: [/panel, /agent]
+    schedule:
+      interval: weekly
+  # The panel's Python packages
+  - package-ecosystem: pip
+    directory: /panel
+    schedule:
+      interval: weekly
+    groups:
+      panel:
+        patterns: ["*"]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

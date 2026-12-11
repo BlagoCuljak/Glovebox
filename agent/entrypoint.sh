@@ -5,6 +5,7 @@ if [ -d /broker ]; then
   mkdir -p ~/.ssh && chmod 700 ~/.ssh
   [ -f /broker/ssh_config ] && cp /broker/ssh_config ~/.ssh/config && chmod 600 ~/.ssh/config
   [ -f /broker/pg_service.conf ] && export PGSERVICEFILE=/broker/pg_service.conf
+  # shellcheck source=/dev/null
   [ -f /broker/env ] && set -a && . /broker/env && set +a
   mkdir -p ~/.claude
   mkdir -p ~/.codex
