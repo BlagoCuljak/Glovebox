@@ -22,7 +22,7 @@ jobs:
       - name: shellcheck
         run: shellcheck install.sh glovebox agent/*.sh tests/*.sh
       - name: Python syntax
-        run: python3 -m py_compile panel/app.py
+        run: python3 -m py_compile panel/app.py tests/panel_ui.py
       - name: Compose file
         run: |
           printf 'WARPGATE_ADMIN_PASSWORD=x\nWARPGATE_ADMIN_TOKEN=x\nPANEL_PASSWORD=x\n' > .env
@@ -53,6 +53,11 @@ jobs:
         run: ./install.sh
       - name: End-to-end and hostile-agent test
         run: tests/e2e.sh
+      - name: Panel in a browser
+        run: |
+          pip install --quiet playwright
+          python3 -m playwright install --with-deps chromium >/dev/null
+          python3 tests/panel_ui.py
       - name: Logs
         if: failure()
         run: |

@@ -180,6 +180,58 @@ def to_request(t):
 
 
 # ---------------------------------------------------------------- templates
+VALIDATE = r"""
+// Checks each field while you type. A message under the field says what is wrong;
+// the same message blocks Save, so nothing invalid is sent.
+const list=cs=>[...new Set(cs)].map(c=>c===' '?'space':c).join(', ');
+const RULES={
+ name:v=>{const bad=v.replace(/[a-z0-9-]/g,'');
+  if(/[A-Z]/.test(bad))return 'Use lowercase letters. Not allowed: '+list(bad)+'.';
+  if(bad)return 'Not allowed: '+list(bad)+'. Use lowercase letters, digits and dashes.';
+  return v.startsWith('-')?'Start with a letter or digit, not a dash.':''},
+ host:v=>{const m=v.match(/^([a-z][a-z0-9+.-]*:\/\/)/i);
+  if(m)return 'Enter only the host name or IP address, without '+m[1]+'.';
+  if(/^[^:\s]+:\d+$/.test(v))return 'Put the port in the Port field.';
+  if(/\//.test(v))return 'Enter only the host name or IP address, without a path.';
+  const bad=v.replace(/[A-Za-z0-9.:_-]/g,'');
+  return bad?'Not allowed in a host name: '+list(bad)+'.':''},
+ port:v=>v===''||(/^\d+$/.test(v)&&+v>=1&&+v<=65535)?'':'A port is a number from 1 to 65535.',
+ username:v=>/\s/.test(v)?'A username cannot contain spaces.':'',
+ database:v=>/\s/.test(v)?'A database name cannot contain spaces.':'',
+ url:v=>!/^https?:\/\//i.test(v)?'Start with https:// or http://.':/\s/.test(v)?'A URL cannot contain spaces.':
+  /^https?:\/\/[^\/]+$|^https?:\/\/[^\/]+\//i.test(v)?'':'Add a host name after '+v.match(/^https?:\/\//i)[0]+'.',
+ header:v=>{const bad=v.replace(/[A-Za-z0-9-]/g,'');
+  return bad?'Not allowed in a header name: '+list(bad)+'. Example: Authorization.':''},
+ secret:(v,f)=>{const mode=f.dataset.secret||(f.kind&&f.kind.value==='ssh'?f.ssh_auth.value:'other');
+  const key=/-----BEGIN [A-Z ]*PRIVATE KEY-----/.test(v);
+  if(mode==='key'){
+   if(!key)return 'This is not a private key. A key file starts with a "BEGIN ... PRIVATE KEY" line.';
+   if(!/-----END [A-Z ]*PRIVATE KEY-----/.test(v))return 'The key is cut off: its last line, "END ... PRIVATE KEY", is missing.';
+   if(/ENCRYPTED/.test(v))return 'This key has a passphrase. Paste a key without one.';}
+  if(mode==='password'&&key)return 'This is a private key. Choose "Private key" under SSH authentication.';
+  return ''}
+};
+document.querySelectorAll('form').forEach(f=>{
+ const fields=[...f.elements].filter(e=>e.name&&(RULES[e.name]||e.required||e.dataset.req));
+ const hint=e=>{let h=e.nextElementSibling;
+  if(!h||!h.classList.contains('hint')){h=document.createElement('div');h.className='hint';h.setAttribute('role','alert');e.after(h);}return h};
+ const check=e=>{let msg='';
+  if(e.offsetParent!==null){
+   if(e.value==='')msg=e.required?'Required.':'';
+   else if(RULES[e.name])msg=RULES[e.name](e.name==='secret'?e.value:e.value.trim(),f);}
+  e.setCustomValidity(msg);
+  const show=e.dataset.touched&&msg;
+  hint(e).textContent=show?msg:'';e.classList.toggle('bad',!!show);};
+ const all=()=>fields.forEach(check);
+ fields.forEach(e=>{
+  e.addEventListener('input',()=>{e.dataset.touched=1;all()});
+  e.addEventListener('blur',()=>{if(e.value!==''){e.dataset.touched=1;check(e)}});});
+ f.addEventListener('change',all);
+ f.addEventListener('invalid',ev=>{ev.target.dataset.touched=1;check(ev.target)},true);
+ f.validateAll=all;all();
+});
+"""
+
 BASE = """<!doctype html><html><head><meta charset="utf-8"><title>Glovebox</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
@@ -193,10 +245,13 @@ label{display:block;margin:.7rem 0 .2rem;font-weight:600;font-size:.9rem}input,s
 .card{background:#fff;border:1px solid #e3e3e3;border-radius:6px;padding:1rem 1.2rem;margin:1rem 0}.muted{color:#666;font-size:.9rem}
 .warn{background:#fff6e0;border-color:#e8c060}.ok{background:#eaf7ea;border-color:#8c8}
 nav a{margin-right:1rem}
+.hint{color:#b3261e;font-size:.88rem;min-height:1.2em;margin-top:.15rem}
+input.bad,textarea.bad{border-color:#b3261e;outline:1px solid #b3261e}
 </style></head><body>
 <nav><a href="/">Services</a><a href="/add">Add service</a><a href="/sessions">Agent sessions</a>
 <a href="https://127.0.0.1:8888/@warpgate/admin" target="_blank" rel="noopener">Warpgate (approvals, recordings, audit) ↗</a></nav>
-{% block body %}{% endblock %}</body></html>"""
+{% block body %}{% endblock %}
+<script>""" + VALIDATE + """if(window.sw)sw();</script></body></html>"""
 
 INDEX = """{% extends "base" %}{% block body %}
 <h1>Services</h1>
@@ -214,18 +269,19 @@ ADD = """{% extends "base" %}{% block body %}
 <h1>Add service</h1>
 <form method="post" action="/add" class="card"><input type="hidden" name="csrf" value="{{csrf}}">
 <label>Name (what the agent uses, e.g. <code>prod-db</code>). Lowercase letters, digits and dashes.</label>
-<input name="name" required maxlength="41" pattern="[a-z0-9][a-z0-9\\-]*" title="Lowercase letters, digits and dashes, starting with a letter or digit" autocapitalize="none" spellcheck="false">
+<input name="name" required maxlength="41" pattern="[a-z0-9][a-z0-9\\-]*" title="Lowercase letters, digits and dashes, starting with a letter or digit" autocapitalize="none" spellcheck="false" autofocus>
 <label>Type</label><select name="kind" id="kind" onchange="sw()">
 <option value="ssh">SSH server</option><option value="postgres">PostgreSQL</option><option value="http">HTTP API</option></select>
 <label>Description (shown to you and the agent)</label><input name="description">
-<div id="f-hostport"><label>Host</label><input name="host"><label>Port</label><input name="port" type="number"></div>
-<div id="f-user"><label>Username on the target</label><input name="username"></div>
+<div id="f-hostport"><label>Host (name or IP address)</label><input name="host" data-req="1" autocapitalize="none" spellcheck="false">
+<label>Port</label><input name="port" inputmode="numeric" maxlength="5"></div>
+<div id="f-user"><label>Username on the target</label><input name="username" data-req="1" autocapitalize="none" spellcheck="false"></div>
 <div id="f-ssh"><label>SSH authentication</label><select name="ssh_auth">
 <option value="password">Password</option><option value="key">Private key (PEM / OpenSSH)</option></select></div>
 <div id="f-pg"><label>Database</label><input name="database"><label>TLS to the database</label>
 <select name="tls"><option value="Required">Required, verify certificate</option><option value="Preferred">Preferred, no verification</option><option value="Disabled">Disabled (lab only)</option></select></div>
-<div id="f-http"><label>Base URL</label><input name="url" placeholder="https://api.example.com">
-<label>Header name</label><input name="header" value="Authorization">
+<div id="f-http"><label>Base URL</label><input name="url" data-req="1" placeholder="https://api.example.com" autocapitalize="none" spellcheck="false">
+<label>Header name</label><input name="header" data-req="1" value="Authorization">
 <label>Header value prefix</label><input name="header_prefix" value="Bearer "></div>
 <label>Secret (password, private key or API token)</label><textarea name="secret" rows="4" required autocomplete="off"></textarea>
 <label><input type="checkbox" name="approval" style="width:auto"> Require my approval in Warpgate for every connection</label>
@@ -234,7 +290,9 @@ ADD = """{% extends "base" %}{% block body %}
 function sw(){const k=document.getElementById('kind').value;
 const show=(id,on)=>document.getElementById(id).style.display=on?'':'none';
 show('f-hostport',k!=='http');show('f-user',k!=='http');show('f-ssh',k==='ssh');show('f-pg',k==='postgres');show('f-http',k==='http');
-document.querySelector('[name=port]').placeholder=k==='ssh'?'22':'5432';}sw();
+document.querySelector('[name=port]').placeholder=k==='ssh'?'22':'5432';
+document.querySelectorAll('[data-req]').forEach(e=>e.required=e.offsetParent!==null);
+const f=document.querySelector('form.card');if(f.validateAll)f.validateAll();}sw();
 </script>{% endblock %}"""
 
 TRUST = """{% extends "base" %}{% block body %}
@@ -257,8 +315,8 @@ reinstalled, but it is also what an attack looks like. Only trust the new key if
 
 ROTATE = """{% extends "base" %}{% block body %}
 <h1>Change secret for {{name}}</h1>
-<form method="post" action="/rotate/{{name}}" class="card"><input type="hidden" name="csrf" value="{{csrf}}">
-<label>New secret</label><textarea name="secret" rows="4" required autocomplete="off"></textarea>
+<form method="post" action="/rotate/{{name}}" class="card" data-secret="{{mode}}"><input type="hidden" name="csrf" value="{{csrf}}">
+<label>New {{ {"key": "private key (PEM / OpenSSH, no passphrase)", "password": "password"}.get(mode, "secret") }}</label><textarea name="secret" rows="4" required autocomplete="off"></textarea>
 <p><button class="primary">Save</button></p></form>{% endblock %}"""
 
 SESSIONS = """{% extends "base" %}{% block body %}
@@ -336,6 +394,22 @@ def add(request: Request, csrf: str = Form(...), name: str = Form(...), kind: st
         raise HTTPException(400, "name: lowercase letters, digits and dashes")
     if any(t["name"] == name for t in targets()):
         raise HTTPException(400, "a service with that name exists")
+    host, username, url, header = host.strip(), username.strip(), url.strip(), header.strip()
+    if kind in ("ssh", "postgres"):
+        if not re.fullmatch(r"[A-Za-z0-9.:_-]+", host):
+            raise HTTPException(400, "Enter the host as a name or IP address, without a scheme, port or path.")
+        if port and not (port.isdigit() and 1 <= int(port) <= 65535):
+            raise HTTPException(400, "The port must be a number from 1 to 65535.")
+        if not username or re.search(r"\s", username):
+            raise HTTPException(400, "Enter the username on the target, without spaces.")
+    if kind == "ssh" and ssh_auth == "key" and "PRIVATE KEY-----" not in secret:
+        raise HTTPException(400, "That secret is not a private key. Paste the whole key file, "
+                                 "from -----BEGIN to -----END.")
+    if kind == "http":
+        if not re.match(r"https?://[^/\s]+", url):
+            raise HTTPException(400, "The base URL must start with https:// or http://.")
+        if not re.fullmatch(r"[A-Za-z0-9-]+", header):
+            raise HTTPException(400, "The header name may contain only letters, digits and dashes.")
     secret = secret.strip() + ("\n" if "PRIVATE KEY" in secret else "")
     common = {"name": name, "description": description, "ticket_requests_disabled": True,
               "ticket_require_approval": False, "require_approval": bool(approval)}
@@ -351,7 +425,13 @@ def add(request: Request, csrf: str = Form(...), name: str = Form(...), kind: st
         t = wgreq("POST", "/targets", json={**common, "options": {
             "kind": "Ssh", "host": host, "port": int(port or 22), "username": username,
             "allow_insecure_algos": False, "auth": auth_opt}})
-        return trust_page(t)
+        try:
+            return trust_page(t)
+        except HTTPException as e:
+            # Don't keep a service that never connected: saving the corrected form would
+            # otherwise fail with "a service with that name exists".
+            remove_target(t, forget_host=False)
+            raise HTTPException(e.status_code, e.detail + " Nothing was saved; correct the form and save again.")
 
     if kind == "postgres":
         kv_put(name, {"secret": secret})
@@ -395,12 +475,40 @@ def known_hosts(host, port):
     return [kh for kh in (wgreq("GET", "/ssh/known-hosts") or []) if kh["host"] == host and kh["port"] == port]
 
 
+def explain_unreachable(o, detail):
+    where, d = f"{o['host']}:{o['port']}", detail.lower()
+    try_it = f"Check that `ssh -p {o['port']} {o['username']}@{o['host']}` works from your own terminal."
+    if "timed out" in d:
+        return (f"No answer from {where} within 30 seconds. Check the address and port, and that this "
+                f"machine can reach that network (is a VPN needed?). {try_it}")
+    if "lookup address" in d or "name resolution" in d or "not known" in d:
+        return f"The name {o['host']} does not resolve from this machine. Check the spelling, or use the IP address."
+    if "refused" in d:
+        return f"{o['host']} refused the connection on port {o['port']}. Check the port. {try_it}"
+    return f"Could not reach {where} to read its host key: {detail}"
+
+
+def remove_target(t, forget_host=True):
+    for tk in tickets():
+        if tk["target_id"] == t["id"]:
+            wgreq("DELETE", f"/tickets/{tk['id']}", ok=(204, 404))
+    wgreq("DELETE", f"/targets/{t['id']}", ok=(200, 204, 404))
+    o = t["options"]
+    if o["kind"] == "Ssh":
+        if forget_host:
+            for kh in known_hosts(o["host"], o["port"]):
+                wgreq("DELETE", f"/ssh/known-hosts/{kh['id']}", ok=(200, 204, 404))
+        if o["auth"].get("kind") == "PublicKey" and o["auth"].get("key_id"):
+            wgreq("DELETE", f"/ssh/own-keys/{o['auth']['key_id']}", ok=(200, 204, 404, 409))
+    kv_delete(t["name"])
+
+
 def trust_page(t):
     o = t["options"]
     try:
         k = wgreq("POST", "/ssh/check-host-key", json={"target_id": t["id"]})
     except HTTPException as e:
-        raise HTTPException(502, f"Could not reach {o['host']} to read its host key: {e.detail}")
+        raise HTTPException(502, explain_unreachable(o, str(e.detail)))
     kt, kb = k["remote_key_type"], k["remote_key_base64"]
     pinned = [fingerprint(kh["key_base64"]) for kh in known_hosts(o["host"], o["port"]) if kh["key_type"] == kt]
     return page("trust", name=t["name"], host=o["host"], port=o["port"], key_type=kt, key_b64=kb,
@@ -411,26 +519,17 @@ def trust_page(t):
 @app.post("/delete/{name}")
 def delete(request: Request, name: str, csrf: str = Form(...)):
     check_csrf(request, csrf)
-    t = target_by_name(name)
-    for tk in tickets():
-        if tk["target_id"] == t["id"]:
-            wgreq("DELETE", f"/tickets/{tk['id']}", ok=(204, 404))
-    wgreq("DELETE", f"/targets/{t['id']}", ok=(200, 204, 404))
-    o = t["options"]
-    if o["kind"] == "Ssh":
-        for kh in wgreq("GET", "/ssh/known-hosts") or []:
-            if kh["host"] == o["host"] and kh["port"] == o["port"]:
-                wgreq("DELETE", f"/ssh/known-hosts/{kh['id']}", ok=(200, 204, 404))
-        if o["auth"].get("kind") == "PublicKey" and o["auth"].get("key_id"):
-            wgreq("DELETE", f"/ssh/own-keys/{o['auth']['key_id']}", ok=(200, 204, 404, 409))
-    kv_delete(name)
+    remove_target(target_by_name(name))
     return RedirectResponse("/", 303)
 
 
 @app.get("/rotate/{name}")
 def rotate_form(name: str):
-    target_by_name(name)
-    return page("rotate", name=name)
+    o = target_by_name(name)["options"]
+    mode = "other"
+    if o["kind"] == "Ssh":
+        mode = "key" if o["auth"].get("kind") == "PublicKey" else "password"
+    return page("rotate", name=name, mode=mode)
 
 
 @app.post("/rotate/{name}")
