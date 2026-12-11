@@ -15,7 +15,7 @@
 #   glovebox panel                 print the web UI addresses and passwords
 #   glovebox up | down | status | logs [service]
 #   glovebox reload                apply changes to egress/allowlist.txt (restarts the proxy)
-#   glovebox demo                  start demo SSH (password + key), PostgreSQL and fake GitHub servers
+#   glovebox demo                  start demo servers: SSH, PostgreSQL, MySQL, Kubernetes, fake GitHub
 #   glovebox update                rebuild the sandbox image (newer Claude Code / Codex)
 #   glovebox init                  write a .glovebox file in this folder: the services its sessions get
 #   glovebox backup [FILE]         archive the secrets, services and .env (--encrypt, --with-logins,
@@ -326,6 +326,7 @@ import json, os, re, sys
 d = json.loads(sys.argv[1]); out = sys.argv[2]
 ssh, pg, env = [], [], []
 fwd, next_port, github = [], 9801, None   # routes for the local forwarder (agent/forward.js)
+my, kube = [], []
 md = ["# Brokered services (glovebox)", "",
       "You are running in a sandbox. You can use the services below; a broker injects the",
       "credentials, so you never see them and must not try to obtain them. Connections are recorded.",
@@ -372,6 +373,16 @@ for s in d["services"]:
                   "`gh api ...`). The broker adds the token; you have none and must not look for one. "
                   "git shows github.com remotes as `http://github.localhost/...`; that is the broker, leave it. "
                   "Clone with `git clone https://github.com/...`, not `gh repo clone`, which would save the local address.")
+    elif k == "MySql":
+        # Warpgate requires TLS and checks the ticket in the user name; its certificate is self-signed.
+        my += [f"[client_{n}]", "host=warpgate", "port=33306", f"user=ticket-{t}", "password=ticket",
+               "ssl", "skip-ssl-verify-server-cert"] + ([f"database={s['db']}"] if s["db"] else []) + [""]
+        md.append(f"- **{n}** (MySQL){desc}: `mysql --defaults-group-suffix=_{n}`, e.g. "
+                  f"`mysql --defaults-group-suffix=_{n} -e 'show tables'`; `mysqldump` takes the same option.")
+    elif k == "Kubernetes":
+        kube.append((n, t))
+        md.append(f"- **{n}** (Kubernetes){desc}: `kubectl --context {n} get pods -A` or any other kubectl command "
+                  f"with `--context {n}`.")
 if not d["services"]:
     md.append("- (none in this session)")
 md += ["", f"Access expires at {d['expiry']} UTC."]
@@ -382,6 +393,16 @@ def w(name, lines):
 w("ssh_config", ssh); w("pg_service.conf", pg); w("env", env); w("BROKER.md", md)
 if fwd:
     w("forward.json", [json.dumps(fwd)])
+w("my.cnf", my)
+# One context per Kubernetes service. The ticket selects the cluster, so all of them point at
+# the same Warpgate listener. JSON is valid kubeconfig YAML.
+kubeconfig = {"apiVersion": "v1", "kind": "Config", "preferences": {},
+              "current-context": kube[0][0] if kube else "",
+              "clusters": [{"name": n, "cluster": {"server": "https://warpgate:8443", "insecure-skip-tls-verify": True}}
+                           for n, t in kube],
+              "users": [{"name": n, "user": {"token": "ticket-" + t}} for n, t in kube],
+              "contexts": [{"name": n, "context": {"cluster": n, "user": n}} for n, t in kube]}
+w("kubeconfig", [json.dumps(kubeconfig, indent=1)])
 PY
 
   local n; n=$(python3 -c 'import json,sys; print(len(json.loads(sys.argv[1])["services"]))' "$resp")
@@ -817,6 +838,8 @@ Demo servers are running. Add them in the panel ($PANEL -> Add service):
   demo-ssh      SSH         host demo-ssh      port 2222  user demo    password demo-ssh-S3cret
   demo-ssh-key  SSH (key)   host demo-ssh-key  port 2222  user deploy  private key: contents of $GB_DIR/demo/id_demo
   demo-pg       PostgreSQL  host demo-pg       port 5432  user app     database app  TLS Disabled  password demo-pg-S3cret
+  demo-mysql    MySQL       host demo-mysql    port 3306  user app     database app  TLS Disabled  password demo-mysql-S3cret
+  demo-k8s      Kubernetes  cluster URL https://demo-k8s:6443  certificate: Do not verify  token demo-k8s-S3cret
   demo-github   GitHub      GitHub address http://demo-github  token demo-github-T0ken
                 (a fake GitHub with one repository; in the sandbox: git clone https://github.com/demo/repo.git)
 MSG

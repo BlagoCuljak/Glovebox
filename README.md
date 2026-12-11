@@ -79,6 +79,8 @@ or "how many orders came in today in prod-db". The agent reads a generated `CLAU
 | PostgreSQL | `psql service=prod-db` |
 | HTTP API | `curl http://127.0.0.1:9801/path`, or any HTTP client with that base URL |
 | GitHub | `git clone`, `git pull`, `git push` with `https://github.com/...` URLs; `gh pr list`, `gh api ...` |
+| MySQL / MariaDB | `mysql --defaults-group-suffix=_shop-db`, also `mysqldump` |
+| Kubernetes | `kubectl --context lab-cluster get pods` |
 
 A sandbox session against the demo servers. The agent types no password and holds none:
 
@@ -97,8 +99,8 @@ edit the code, run it, and make local git commits, as in a normal session. These
   The repository's own git config is not changed. Without a GitHub service, `github.com` is not
   reachable and push fails: push from your own terminal afterwards, or register a git server as an
   SSH service.
-- **Tools.** The image has Node, git, gh, ssh, scp, psql, curl and jq. Add whatever else your project
-  needs to `agent/Dockerfile` and run `glovebox update`.
+- **Tools.** The image has Node, git, gh, ssh, scp, psql, mysql, kubectl, curl and jq. Add whatever
+  else your project needs to `agent/Dockerfile` and run `glovebox update`.
 - **Packages.** Installs work from npm and PyPI. Other registries are blocked until you add them
   to `egress/allowlist.txt`.
 - **Git hooks.** `.git/hooks` is read-only, so the agent can't plant code that you would run later.
@@ -193,6 +195,11 @@ Open `http://127.0.0.1:8090` (run `glovebox panel` for the password) and choose 
   requests: read and write; Metadata: read). A classic token works too, but its scopes cover every
   repository you can reach. Leave the address at `https://github.com`; change it only for a test
   server. GitHub Enterprise Server is not supported.
+- **MySQL / MariaDB.** Enter the host, user, password and database, and choose a TLS mode.
+- **Kubernetes.** Enter the cluster URL (the `server:` line of a kubeconfig) and a service account
+  token, for example from `kubectl create token NAME --duration=8760h`. Warpgate can't be given the
+  cluster's CA certificate, so for a cluster with its own CA, as most self-hosted ones have, choose
+  **Do not verify**. Warpgate drops the agent's impersonation headers (`kubectl --as`).
 - **Require my approval.** Tick this for sensitive services. Every connection then waits until you
   click Approve in Warpgate (`https://127.0.0.1:8888/@warpgate/admin`).
 
@@ -207,13 +214,17 @@ The host-key check for a new SSH service:
 
 ![The panel asks you to compare the server's host-key fingerprint before trusting it](docs/img/panel-trust.png)
 
-**Change secret** rotates a password, key or token. New sessions pick it up immediately.
+**Change secret** rotates a password, key or token. New sessions pick it up immediately, except
+a Kubernetes token: Warpgate keeps its connection to a cluster for up to 5 minutes and uses the
+old token until then.
 **Edit** changes everything except the name, the type and the secret: description, host, port, user,
-database, TLS mode, URL, header and the approval setting. Open tickets stay valid and use the new
-settings. If an SSH service gets a new host or port, you are asked to trust the new host key.
-**Test** checks the real path through Warpgate: a login to the SSH server, a `select 1` on the
-database, or a request to the API's base URL, and says in plain words what failed. The panel also
-runs it right after you add a PostgreSQL or HTTP service.
+database, TLS mode, URL, header, a Kubernetes cluster URL and certificate check, and the approval
+setting. Open tickets stay valid and use the new settings. If an SSH service gets a new host or
+port, you are asked to trust the new host key.
+**Test** checks the real path through Warpgate: a login to the SSH server, a `select 1` on a
+PostgreSQL or MySQL database, a request to the API's base URL, or `GET /api` on a Kubernetes
+cluster with the stored token, and says in plain words what failed. The panel also runs it right
+after you add a PostgreSQL, MySQL, HTTP or Kubernetes service.
 **Delete** removes the service, its secret, its pinned host key and its open tickets.
 
 Every sandbox session gets a ticket for each service, valid for 4 hours (`--ttl` to change).
@@ -227,8 +238,9 @@ Tickets are revoked when the agent exits. **Agent sessions → Revoke all** cuts
 glovebox demo
 ```
 
-This starts a password SSH server, a key-only SSH server, a PostgreSQL server and a fake GitHub
-with one repository, and prints what to enter in the panel. No real GitHub token is needed.
+This starts a password SSH server, a key-only SSH server, a PostgreSQL server, a MariaDB server, a
+Kubernetes API server (k3s without its agent, so no privileged mode) and a fake GitHub with one
+repository, and prints what to enter in the panel. No real GitHub token is needed.
 
 ### How HTTP and GitHub services reach the broker
 
@@ -288,12 +300,13 @@ dependency update, together with `tests/allowlist.sh`, which checks `--allow` se
 
 | Attempt | Result |
 |---|---|
-| Use SSH (password and key), scp, and PostgreSQL | works |
+| Use SSH (password and key), scp, PostgreSQL, MySQL and kubectl | works |
+| Act as another Kubernetes user with `kubectl --as` | header dropped |
 | git clone, push and pull to `https://github.com/...`, and `gh`, against a fake GitHub | works |
 | Use an HTTP API through the local forwarder, without sending a ticket | works |
 | Use an HTTP API with a wrong ticket or none | 401 |
 | Find the GitHub token in env, files, git config, gh, or any process's arguments or environment | not present |
-| Find passwords or private keys in env, files, ssh config, or the session files | not present |
+| Find passwords or private keys in env, files, ssh config, my.cnf, kubeconfig, or the session files | not present |
 | Reach OpenBao or the panel | name doesn't resolve (separate internal network) |
 | Reach the internet directly | no route |
 | Reach a site that isn't on the allowlist, through the proxy | 403 |
@@ -331,6 +344,8 @@ dependency update, together with `tests/allowlist.sh`, which checks `--allow` se
   when a new one is released, and CI runs the end-to-end test against it. To update by hand,
   raise the image tag and run `glovebox up`. Read the release notes first: Warpgate is pre-1.0
   and changes its API between versions.
+- **Older installations.** `./install.sh` turns on Warpgate's MySQL and Kubernetes listeners in an
+  installation made before they existed. Services and secrets stay as they are.
 
 ## Limits
 
@@ -361,8 +376,12 @@ dependency update, together with `tests/allowlist.sh`, which checks `--allow` se
   agent could read `.env` or use Docker, so it can't be protected.
 - **Codex's own sandbox.** If its built-in sandbox fails inside the container, run
   `glovebox codex --sandbox danger-full-access`. The Glovebox container is then the boundary.
-- **Warpgate is pre-1.0.** Update it promptly (see [Update](#update)). Only its SSH, PostgreSQL
-  and HTTP listeners are enabled.
+- **Warpgate is pre-1.0.** Update it promptly (see [Update](#update)). Only its SSH, PostgreSQL,
+  MySQL, Kubernetes and HTTP listeners are enabled.
+- **Kubernetes clusters with their own CA aren't verified.** Warpgate 0.32 has no setting for a
+  cluster's CA certificate, so it can check a cluster's certificate only if a public CA signed
+  it. Otherwise choose **Do not verify**, and keep the network between Warpgate and the cluster
+  trusted.
 
 ## Files
 
@@ -371,7 +390,7 @@ install.sh            install, uninstall, purge
 glovebox              the CLI
 compose.yaml          services and networks
 panel/app.py          the web UI (FastAPI, one file)
-agent/                sandbox image: Claude Code, Codex, ssh, psql, git, gh
+agent/                sandbox image: Claude Code, Codex, ssh, psql, mysql, kubectl, git, gh
 agent/forward.js      local forwarder for HTTP and GitHub services
 egress/allowlist.txt  domains the sandbox may reach
 egress/profiles/      extra domains for one session (glovebox --allow NAME)

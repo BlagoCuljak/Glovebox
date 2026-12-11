@@ -49,6 +49,8 @@ services = [
          ssh_auth="password", secret="demo-ssh-S3cret"),
     dict(name="cli-pg", kind="postgres", host="demo-pg", port="5432", username="app",
          database="app", tls="Disabled", secret="demo-pg-S3cret"),
+    dict(name="cli-my", kind="mysql", host="demo-mysql", port="3306", username="app",
+         database="app", tls="Disabled", secret="demo-mysql-S3cret"),
 ]
 for s in services:
     call("/delete/" + s["name"], {"csrf": csrf})
@@ -119,7 +121,7 @@ yes "the launcher says none" "grep -q 'services: none' $work/err"
 
 printf 'ttl = 30\n' > "$work/p/.glovebox"
 out=$(session "$work/p") || true
-yes "a file with only ttl keeps all services" "[ \"\$(printf '%s\n' \"$out\" | grep -c 'cli-')\" = 2 ]"
+yes "a file with only ttl keeps all services" "[ \"\$(printf '%s\n' \"$out\" | grep -c 'cli-')\" = 2 ] && grep -q 'services: .*cli-my' $work/err"
 yes "ttl from the file is used" "grep -q 'expires in 30m' $work/err"
 session "$work/p" --ttl 45 >/dev/null || true
 yes "--ttl overrides the file" "grep -q 'expires in 45m' $work/err"
@@ -169,9 +171,11 @@ rm -rf "${work:?}/p"; mkdir "$work/p"; chmod 755 "$work/p"
 list() { "$GB" list 2>/dev/null | awk '{print $1}' | grep '^cli-' | sort | tr '\n' ' '; }
 # shellcheck disable=SC2329  # called through eval by yes()
 works() {  # a brokered connection to each service works, in a fresh session
-  "$GB" run --workdir "$work/p" --services cli-ssh,cli-pg sh -c '
+  "$GB" run --workdir "$work/p" --services cli-ssh,cli-pg,cli-my sh -c '
     for _ in $(seq 1 20); do psql service=cli-pg -Atc "select 1" >/dev/null 2>&1 && break; sleep 2; done
-    [ "$(ssh cli-ssh whoami)" = demo ] && [ "$(psql service=cli-pg -Atc "select 1")" = 1 ]' </dev/null 2>/dev/null
+    for _ in $(seq 1 20); do mysql --defaults-group-suffix=_cli-my -e "select 1" >/dev/null 2>&1 && break; sleep 2; done
+    [ "$(ssh cli-ssh whoami)" = demo ] && [ "$(psql service=cli-pg -Atc "select 1")" = 1 ] &&
+    [ "$(mysql --defaults-group-suffix=_cli-my -Ne "select 1")" = 1 ]' </dev/null 2>/dev/null
 }
 yes "connections work before the backup" works
 
@@ -203,7 +207,7 @@ echo "this is not a backup" > "$work/junk"
 if "$GB" restore --yes "$work/junk" 2>"$work/err"; then bad "a file that is not a backup is refused"; else ok "a file that is not a backup is refused"; fi
 yes "with a plain message" "grep -q 'not a usable Glovebox backup' $work/err"
 "$GB" restore --yes "$bk" >/dev/null 2>"$work/err" && ok "restore runs" || { bad "restore runs"; cat "$work/err"; }
-[ "$(list)" = "cli-pg cli-ssh " ] && ok "the services are back" || bad "the services are back (got: $(list))"
+[ "$(list)" = "cli-my cli-pg cli-ssh " ] && ok "the services are back" || bad "the services are back (got: $(list))"
 yes "the old .env was kept" "[ -f $GB_DIR/.env.before-restore ]"
 yes "a brokered connection works again, so the secrets came back" works
 rm -f "$GB_DIR/.env.before-restore"
@@ -222,7 +226,7 @@ yes "and .env is untouched, no .env.before-restore" "[ \"\$(sha256sum $GB_DIR/.e
 [ "$(list)" = "" ] && ok "and the stack was not touched (services still deleted)" || bad "and the stack was not touched"
 yes "and the panel is still up" "curl -fs -o /dev/null -u admin:$PANEL_PASSWORD $PANEL/api/services"
 "$GB" restore --yes "$enc" >/dev/null 2>"$work/err" && ok "the right passphrase restores" || { bad "the right passphrase restores"; cat "$work/err"; }
-[ "$(list)" = "cli-pg cli-ssh " ] && ok "the services are back" || bad "the services are back (got: $(list))"
+[ "$(list)" = "cli-my cli-pg cli-ssh " ] && ok "the services are back" || bad "the services are back (got: $(list))"
 yes "a brokered connection works again" works
 
 echo

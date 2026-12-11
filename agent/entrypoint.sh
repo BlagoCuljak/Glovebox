@@ -5,6 +5,9 @@ if [ -d /broker ]; then
   mkdir -p ~/.ssh && chmod 700 ~/.ssh
   [ -f /broker/ssh_config ] && cp /broker/ssh_config ~/.ssh/config && chmod 600 ~/.ssh/config
   [ -f /broker/pg_service.conf ] && export PGSERVICEFILE=/broker/pg_service.conf
+  # The MariaDB client reads $MYSQL_HOME/my.cnf: one option group per MySQL service.
+  [ -f /broker/my.cnf ] && export MYSQL_HOME=/broker
+  [ -f /broker/kubeconfig ] && export KUBECONFIG=/broker/kubeconfig
   # shellcheck source=/dev/null
   [ -f /broker/env ] && set -a && . /broker/env && set +a
   mkdir -p ~/.claude

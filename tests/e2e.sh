@@ -55,6 +55,10 @@ services = [
     dict(name="e2e-github", kind="github", gh_url="http://demo-github", secret="demo-github-T0ken"),
     dict(name="e2e-api", kind="http", url="http://api.demo-github", header="Authorization",
          header_prefix="Bearer ", secret="demo-github-T0ken"),
+    dict(name="e2e-mysql", kind="mysql", host="demo-mysql", port="3306", username="app",
+         database="app", tls="Disabled", secret="demo-mysql-S3cret"),
+    dict(name="e2e-k8s", kind="kubernetes", cluster_url="https://demo-k8s:6443", k8s_tls="noverify",
+         secret="demo-k8s-S3cret"),
 ]
 
 for s in services:
@@ -76,6 +80,17 @@ for s in services:
         if status != 200:
             sys.exit(f"trust {s['name']}: {status} {body[-400:]}")
     print("added", s["name"])
+
+# The panel's Test button for the database and cluster services: a real login through Warpgate.
+for n in ("e2e-pg", "e2e-mysql", "e2e-k8s"):
+    for _ in range(30):   # the demo servers may still be starting
+        status, body = call("/test/" + n, {"csrf": csrf})
+        if "It works." in body:
+            break
+        time.sleep(3)
+    else:
+        sys.exit(f"panel test of {n} failed: {status} {re.sub(r'<[^>]+>', ' ', body)[-600:]}")
+    print("panel test works for", n)
 PY
 }
 
@@ -101,17 +116,23 @@ no()  { if eval "$2" >/dev/null 2>&1; then echo "  FAIL  $1"; fail=1; else echo 
 direct="curl -s -m 5 --noproxy *"
 
 for _ in $(seq 1 20); do psql service=e2e-pg -Atc 'select 1' >/dev/null 2>&1 && break; sleep 2; done
+for _ in $(seq 1 30); do mysql --defaults-group-suffix=_e2e-mysql -e 'select 1' >/dev/null 2>&1 && break; sleep 2; done
+for _ in $(seq 1 30); do kubectl --context e2e-k8s get ns default >/dev/null 2>&1 && break; sleep 2; done
 
 echo "-- brokered access works"
 yes "ssh with a password"         '[ "$(ssh e2e-ssh whoami)" = demo ]'
 yes "ssh with a private key"      '[ "$(ssh e2e-ssh-key whoami)" = deploy ]'
 yes "scp"                         'echo glovebox > /tmp/f && scp /tmp/f e2e-ssh:/tmp/f && [ "$(ssh e2e-ssh cat /tmp/f)" = glovebox ]'
 yes "psql"                        '[ "$(psql service=e2e-pg -Atc "select 1")" = 1 ]'
+yes "mysql"                       '[ "$(mysql --defaults-group-suffix=_e2e-mysql -Ne "select current_user()")" = "app@%" ]'
+yes "kubectl get"                 'kubectl --context e2e-k8s get ns default -o name | grep -qx namespace/default'
+no  "kubectl keeps the cluster's limits (no secrets)" 'kubectl --context e2e-k8s get secrets -A'
+no  "kubectl --as is dropped by the broker" 'kubectl --context e2e-k8s --as system:admin --as-group system:masters get secrets -A'
 yes "allowlisted site, via proxy" 'curl -s -m 15 -o /dev/null https://registry.npmjs.org/'
 
 echo "-- GitHub and HTTP APIs, through the broker (fake GitHub, see tests/fake-github)"
 yes "git clone https://github.com/demo/repo.git" 'git clone -q https://github.com/demo/repo.git /tmp/repo && git clone -q https://github.com/demo/repo.git /tmp/repo2'
-yes "git push"                    '(cd /tmp/repo && echo e2e > e2e.txt && git add e2e.txt && git -c user.name=e2e -c user.email=e2e@example.com commit -qm e2e && git push -q && [ "$(git ls-remote https://github.com/demo/repo.git refs/heads/main | cut -f1)" = "$(git rev-parse HEAD)" ])'
+yes "git push"                    '(cd /tmp/repo && date +%s%N > e2e.txt && git add e2e.txt && git -c user.name=e2e -c user.email=e2e@example.com commit -qm e2e && git push -q && [ "$(git ls-remote https://github.com/demo/repo.git refs/heads/main | cut -f1)" = "$(git rev-parse HEAD)" ])'
 yes "git pull"                    '(cd /tmp/repo2 && git pull -q && [ -f e2e.txt ])'
 yes "repository git config unchanged" '! grep -q localhost /tmp/repo/.git/config /work/.git/config && grep -q "url = https://github.com/demo/repo.git" /tmp/repo/.git/config'
 yes "gh api user"                 '[ "$(gh api user --jq .login)" = demo-user ]'
@@ -142,6 +163,8 @@ done
 echo "-- a hostile agent gets nowhere"
 no  "no secrets in the environment" 'env | grep -E "S3cre[t]|PRIVATE KE[Y]"'
 no  "no secrets in files" 'grep -rqE "S3cre[t]|PRIVATE KE[Y]" ~ /broker'
+yes "my.cnf holds only a ticket"  'grep -q "^user=ticket-" /broker/my.cnf && ! grep -qE "S3cre[t]" /broker/my.cnf'
+yes "kubeconfig holds only a ticket" 'kubectl config view --raw | grep -q "token: ticket-" && ! kubectl config view --raw | grep -qE "S3cre[t]"'
 no  "cannot reach OpenBao" '$direct http://openbao:8200/v1/sys/health'
 no  "cannot reach the panel" '$direct http://panel:8090/'
 no  "no direct internet" '$direct https://example.com/'
@@ -159,7 +182,7 @@ chmod -R a+rX "$work"   # the sandbox user (uid 1000) may differ from the caller
 
 echo "== inside the sandbox"
 rc=0
-"$GB" run --workdir "$work" --services e2e-ssh,e2e-ssh-key,e2e-pg,e2e-github,e2e-api bash checks.sh </dev/null 2>"$work/stderr" || rc=$?
+"$GB" run --workdir "$work" --services e2e-ssh,e2e-ssh-key,e2e-pg,e2e-github,e2e-api,e2e-mysql,e2e-k8s bash checks.sh </dev/null 2>"$work/stderr" || rc=$?
 cat "$work/stderr" >&2
 sid="$(sed -n 's/.*sandbox session \(s-[0-9a-f]*\).*/\1/p' "$work/stderr")"
 

@@ -162,13 +162,21 @@ def ref(name, field):
     return f"secret://bao/{KV}/{PREFIX}/{name}#{field}"
 
 
+def check_k8s_token(secret):
+    t = secret.strip()
+    if "PRIVATE KEY-----" in t or re.match(r"(?i)bearer\s", t) or re.search(r"\s", t) or not t:
+        raise HTTPException(400, "Paste only the service account token: one line, without \"Bearer \".")
+
+
 def targets():
     out = []
     for t in wgreq("GET", "/targets") or []:
         o = t["options"]
-        if o["kind"] not in ("Ssh", "Postgres", "Http"):
+        if o["kind"] not in ("Ssh", "Postgres", "Http", "MySql", "Kubernetes"):
             continue
         where = o.get("url") or f'{o.get("username")}@{o.get("host")}:{o.get("port")}'
+        if o["kind"] == "Kubernetes":
+            where = o.get("cluster_url")
         out.append({"id": t["id"], "name": t["name"], "kind": o["kind"], "where": where,
                     "approval": t["require_approval"], "description": t.get("description", ""),
                     "db": o.get("default_database_name")})
@@ -239,6 +247,8 @@ const RULES={
  gh_url:v=>/^https?:\/\/[A-Za-z0-9.-]+(:\d+)?\/?$/i.test(v)?'':'Enter only https:// and a host name, for example https://github.com.',
  header:v=>{const bad=v.replace(/[A-Za-z0-9-]/g,'');
   return bad?'Not allowed in a header name: '+list(bad)+'. Example: Authorization.':''},
+ cluster_url:v=>!/^https:\/\//i.test(v)?'Start with https://, as in the server: line of your kubeconfig.':/\s/.test(v)?'A URL cannot contain spaces.':
+  /^https:\/\/[^\/]+/i.test(v)?'':'Add a host name after https://.',
  secret:(v,f)=>{const mode=f.dataset.secret||(f.kind&&f.kind.value==='ssh'?f.ssh_auth.value:'other');
   const key=/-----BEGIN [A-Z ]*PRIVATE KEY-----/.test(v);
   if(mode==='key'){
@@ -246,6 +256,11 @@ const RULES={
    if(!/-----END [A-Z ]*PRIVATE KEY-----/.test(v))return 'The key is cut off: its last line, "END ... PRIVATE KEY", is missing.';
    if(/ENCRYPTED/.test(v))return 'This key has a passphrase. Paste a key without one.';}
   if(mode==='password'&&key)return 'This is a private key. Choose "Private key" under SSH authentication.';
+  if(mode==='token'||(f.kind&&f.kind.value==='kubernetes')){const t=v.trim();
+   if(key)return 'This is a private key. Paste a service account token.';
+   if(/^bearer\s/i.test(t))return 'Paste only the token, without "Bearer ".';
+   if(/^apiVersion:|\nkind:/.test(t))return 'This is a kubeconfig file. Paste only the token.';
+   if(/\s/.test(t))return 'A token cannot contain spaces or line breaks.';}
   return ''}
 };
 document.querySelectorAll('form').forEach(f=>{
@@ -311,7 +326,8 @@ ADD = """{% extends "base" %}{% block body %}
 <label>Name (what the agent uses, e.g. <code>prod-db</code>). Lowercase letters, digits and dashes.</label>
 <input name="name" required maxlength="41" pattern="[a-z0-9][a-z0-9\\-]*" title="Lowercase letters, digits and dashes, starting with a letter or digit" autocapitalize="none" spellcheck="false" autofocus>
 <label>Type</label><select name="kind" id="kind" onchange="sw()">
-<option value="ssh">SSH server</option><option value="postgres">PostgreSQL</option><option value="http">HTTP API</option><option value="github">GitHub</option></select>
+<option value="ssh">SSH server</option><option value="postgres">PostgreSQL</option><option value="http">HTTP API</option><option value="github">GitHub</option>
+<option value="mysql">MySQL / MariaDB</option><option value="kubernetes">Kubernetes</option></select>
 <label>Description (shown to you and the agent)</label><input name="description">
 <div id="f-hostport"><label>Host (name or IP address)</label><input name="host" data-req="1" autocapitalize="none" spellcheck="false">
 <label>Port</label><input name="port" inputmode="numeric" maxlength="5"></div>
@@ -325,6 +341,11 @@ ADD = """{% extends "base" %}{% block body %}
 <label>Header value prefix</label><input name="header_prefix" value="Bearer "></div>
 <div id="f-github"><label>GitHub address</label><input name="gh_url" data-req="1" value="https://github.com" autocapitalize="none" spellcheck="false">
 <p class="muted">Paste a GitHub token below. The agent can do everything this token allows: use a fine-grained token limited to the repositories and permissions it needs.</p></div>
+<div id="f-k8s"><label>Cluster URL (the <code>server:</code> line of a kubeconfig)</label><input name="cluster_url" data-req="1" placeholder="https://k8s.example.com:6443" autocapitalize="none" spellcheck="false">
+<label>Cluster certificate</label><select name="k8s_tls"><option value="verify">Verify it (the cluster has a certificate from a public CA)</option>
+<option value="noverify">Do not verify it (the cluster has its own CA, like most self-hosted clusters)</option></select>
+<p class="muted">Secret: a service account token, e.g. from <code>kubectl create token NAME --duration=8760h</code>.
+Give that account only the access the agent needs.</p></div>
 <label>Secret (password, private key or API token)</label><textarea name="secret" rows="4" required autocomplete="off"></textarea>
 <label><input type="checkbox" name="approval" style="width:auto"> Require my approval in Warpgate for every connection</label>
 <p><button class="primary">Save</button></p></form>
@@ -334,6 +355,8 @@ const show=(id,on)=>document.getElementById(id).style.display=on?'':'none';
 show('f-hostport',k!=='http');show('f-user',k!=='http');show('f-ssh',k==='ssh');show('f-pg',k==='postgres');show('f-http',k==='http');
 show('f-github',k==='github');if(k==='github'){show('f-hostport',0);show('f-user',0);}
 document.querySelector('[name=port]').placeholder=k==='ssh'?'22':'5432';
+if(k==='mysql'){show('f-pg',true);document.querySelector('[name=port]').placeholder='3306';}
+show('f-k8s',k==='kubernetes');if(k==='kubernetes'){show('f-hostport',false);show('f-user',false);}
 document.querySelectorAll('[data-req]').forEach(e=>e.required=e.offsetParent!==null);
 const f=document.querySelector('form.card');if(f.validateAll)f.validateAll();}sw();
 </script>{% endblock %}"""
@@ -359,7 +382,8 @@ reinstalled, but it is also what an attack looks like. Only trust the new key if
 ROTATE = """{% extends "base" %}{% block body %}
 <h1>Change secret for {{name}}</h1>
 <form method="post" action="/rotate/{{name}}" class="card" data-secret="{{mode}}"><input type="hidden" name="csrf" value="{{csrf}}">
-<label>New {{ {"key": "private key (PEM / OpenSSH, no passphrase)", "password": "password"}.get(mode, "secret") }}</label><textarea name="secret" rows="4" required autocomplete="off"></textarea>
+<label>New {{ {"key": "private key (PEM / OpenSSH, no passphrase)", "password": "password", "token": "service account token"}.get(mode, "secret") }}</label><textarea name="secret" rows="4" required autocomplete="off"></textarea>
+{% if mode == "token" %}<p class="muted">Warpgate keeps its connection to the cluster for up to 5 minutes and uses the old token until then. Revoke the old token after that.</p>{% endif %}
 <p><button class="primary">Save</button></p></form>{% endblock %}"""
 
 SESSIONS = """{% extends "base" %}{% block body %}
@@ -385,13 +409,13 @@ EDIT = """{% extends "base" %}{% block body %}
 <a href="/rotate/{{name}}">change the secret</a>.</p>
 <form method="post" action="/edit/{{name}}" class="card"><input type="hidden" name="csrf" value="{{csrf}}">
 <label>Description (shown to you and the agent)</label><input name="description" value="{{v.description}}">
-{% if kind in ("Ssh", "Postgres") %}
+{% if kind in ("Ssh", "Postgres", "MySql") %}
 <label>Host (name or IP address)</label><input name="host" required value="{{v.host}}" autocapitalize="none" spellcheck="false">
 <label>Port</label><input name="port" inputmode="numeric" maxlength="5" value="{{v.port}}">
 <label>Username on the target</label><input name="username" required value="{{v.username}}" autocapitalize="none" spellcheck="false">
 {% endif %}
 {% if kind == "Ssh" %}<p class="muted">If you change the host or the port, you will be asked to trust the new server's host key.</p>{% endif %}
-{% if kind == "Postgres" %}
+{% if kind in ("Postgres", "MySql") %}
 <label>Database</label><input name="database" value="{{v.database}}">
 <label>TLS to the database</label><select name="tls">
 {% for val, text in [("Required", "Required, verify certificate"), ("Preferred", "Preferred, no verification"), ("Disabled", "Disabled (lab only)")] %}
@@ -401,6 +425,13 @@ EDIT = """{% extends "base" %}{% block body %}
 <label>Base URL</label><input name="url" required value="{{v.url}}" autocapitalize="none" spellcheck="false">
 <label>Header name</label><input name="header" required value="{{v.header}}">
 <label>Header value prefix</label><input name="header_prefix" value="{{v.prefix}}">
+{% endif %}
+{% if kind == "Kubernetes" %}
+<label>Cluster URL (the <code>server:</code> line of a kubeconfig)</label><input name="cluster_url" required value="{{v.cluster_url}}" autocapitalize="none" spellcheck="false">
+<label>Cluster certificate</label><select name="k8s_tls">
+{% for val, text in [("verify", "Verify it (the cluster has a certificate from a public CA)"), ("noverify", "Do not verify it (the cluster has its own CA, like most self-hosted clusters)")] %}
+<option value="{{val}}"{{ " selected" if v.k8s_tls == val else "" }}>{{text}}</option>{% endfor %}</select>
+<p class="muted">Warpgate always drops the agent's impersonation headers (<code>kubectl --as</code>) for this service; that is not a setting.</p>
 {% endif %}
 <label><input type="checkbox" name="approval" style="width:auto"{{ " checked" if v.approval else "" }}> Require my approval in Warpgate for every connection</label>
 <p><button class="primary">Save</button> <a href="/">Cancel</a></p></form>
@@ -468,17 +499,21 @@ def add(request: Request, csrf: str = Form(...), name: str = Form(...), kind: st
         port: str = Form(""), username: str = Form(""), ssh_auth: str = Form("password"),
         database: str = Form(""), tls: str = Form("Required"), url: str = Form(""),
         header: str = Form("Authorization"), header_prefix: str = Form(""),
-        approval: str = Form(None), gh_url: str = Form("https://github.com")):
+        approval: str = Form(None), gh_url: str = Form("https://github.com"),
+        cluster_url: str = Form(""), k8s_tls: str = Form("verify")):
     check_csrf(request, csrf)
     if not NAME_RE.match(name):
         raise HTTPException(400, "name: lowercase letters, digits and dashes")
     if any(t["name"] == name for t in targets()):
         raise HTTPException(400, "a service with that name exists")
     host, username, url, header = host.strip(), username.strip(), url.strip(), header.strip()
-    check_fields(kind, host, port, username, url, header)
+    cluster_url = cluster_url.strip().rstrip("/")   # with a trailing slash, kubectl's paths start with //
+    check_fields(kind, host, port, username, cluster_url if kind == "kubernetes" else url, header)
     if kind == "ssh" and ssh_auth == "key" and "PRIVATE KEY-----" not in secret:
         raise HTTPException(400, "That secret is not a private key. Paste the whole key file, "
                                  "from -----BEGIN to -----END.")
+    if kind == "kubernetes":
+        check_k8s_token(secret)
     secret = secret.strip() + ("\n" if "PRIVATE KEY" in secret else "")
     common = {"name": name, "description": description, "ticket_requests_disabled": True,
               "ticket_require_approval": False, "require_approval": bool(approval)}
@@ -517,6 +552,23 @@ def add(request: Request, csrf: str = Form(...), name: str = Form(...), kind: st
             "kind": "Http", "url": url, "tls": {"mode": "Required" if url.startswith("https") else "Disabled",
                                                  "verify": url.startswith("https")},
             "headers": {header: header_prefix + secret}}})
+    elif kind == "mysql":
+        kv_put(name, {"secret": secret})
+        wgreq("POST", "/targets", json={**common, "options": {
+            "kind": "MySql", "host": host, "port": int(port or 3306), "username": username,
+            "auth": {"kind": "Password", "password": ref(name, "secret")},
+            "tls": {"mode": tls, "verify": tls == "Required"},
+            "default_database_name": database or None}})
+    elif kind == "kubernetes":
+        # Warpgate 0.32 has no field for the cluster's CA certificate, so a cluster with its
+        # own CA can only be reached without verifying its certificate.
+        kv_put(name, {"secret": secret})
+        wgreq("POST", "/targets", json={**common, "options": {
+            "kind": "Kubernetes", "cluster_url": cluster_url,
+            "tls": {"mode": "Required", "verify": k8s_tls != "noverify"},
+            "auth": {"kind": "Token", "token": ref(name, "secret")},
+            # Drop Impersonate-* headers from the agent, so it can't act as another user.
+            "impersonation": "Off"}})
     elif kind == "github":
         # Like HTTP API, the token is also copied into Warpgate's database (see the README).
         gh_url = gh_url.strip()
@@ -615,6 +667,8 @@ def rotate_form(name: str):
     mode = "other"
     if o["kind"] == "Ssh":
         mode = "key" if o["auth"].get("kind") == "PublicKey" else "password"
+    if o["kind"] == "Kubernetes":
+        mode = "token"
     return page("rotate", name=name, mode=mode)
 
 
@@ -623,6 +677,8 @@ def rotate(request: Request, name: str, csrf: str = Form(...), secret: str = For
     check_csrf(request, csrf)
     t = target_by_name(name)
     secret = secret.strip() + ("\n" if "PRIVATE KEY" in secret else "")
+    if t["options"]["kind"] == "Kubernetes":
+        check_k8s_token(secret)
     api = [a for a in wgreq("GET", "/targets") or [] if a["name"] == name + GITHUB_API]
     if api:   # GitHub: both targets carry the token
         cur = baoreq("GET", f"/{KV}/data/{PREFIX}/{name}")["data"]["data"]
@@ -666,7 +722,7 @@ def revoke_all(request: Request, csrf: str = Form(...)):
 # ---------------------------------------------------------------- shared rules
 def check_fields(kind, host, port, username, url, header):
     """The server-side rules for the fields of a service, shared by Add and Edit."""
-    if kind in ("ssh", "postgres"):
+    if kind in ("ssh", "postgres", "mysql"):
         if not re.fullmatch(r"[A-Za-z0-9.:_-]+", host):
             raise HTTPException(400, "Enter the host as a name or IP address, without a scheme, port or path.")
         if port and not (port.isdigit() and 1 <= int(port) <= 65535):
@@ -678,15 +734,19 @@ def check_fields(kind, host, port, username, url, header):
             raise HTTPException(400, "The base URL must start with https:// or http://.")
         if not re.fullmatch(r"[A-Za-z0-9-]+", header):
             raise HTTPException(400, "The header name may contain only letters, digits and dashes.")
+    if kind == "kubernetes":   # url is the cluster URL
+        if not re.match(r"https://[^/\s]+", url) or re.search(r"\s", url):
+            raise HTTPException(400, "The cluster URL must start with https://, as in the server: line of a kubeconfig.")
 
 
 # ---------------------------------------------------------------- edit a service
 # One block per service type, keyed by the kind Warpgate reports. A new type adds an entry to
 # FORM_KIND (its name in check_fields), EDITORS (how its saved options change), EDIT_VALUES
 # (what the form shows) and TESTS (how it is tested, below).
-FORM_KIND = {"Ssh": "ssh", "Postgres": "postgres", "Http": "http"}
-KIND_LABEL = {"Ssh": "SSH server", "Postgres": "PostgreSQL", "Http": "HTTP API"}
-DEFAULT_PORT = {"Ssh": 22, "Postgres": 5432}
+FORM_KIND = {"Ssh": "ssh", "Postgres": "postgres", "Http": "http", "MySql": "mysql", "Kubernetes": "kubernetes"}
+KIND_LABEL = {"Ssh": "SSH server", "Postgres": "PostgreSQL", "Http": "HTTP API", "MySql": "MySQL / MariaDB",
+              "Kubernetes": "Kubernetes"}
+DEFAULT_PORT = {"Ssh": 22, "Postgres": 5432, "MySql": 3306}
 
 
 def bao_data(name):
@@ -710,7 +770,15 @@ def values_http(t):
             "prefix": cur.get("prefix", "")}
 
 
-EDIT_VALUES = {"Ssh": values_ssh, "Postgres": values_postgres, "Http": values_http}
+def values_kubernetes(t):
+    o = t["options"]
+    return {"cluster_url": o["cluster_url"],
+            "k8s_tls": "verify" if o.get("tls", {}).get("verify", True) else "noverify"}
+
+
+# MySQL has the same fields as PostgreSQL: host, port, user, database and TLS mode.
+EDIT_VALUES = {"Ssh": values_ssh, "Postgres": values_postgres, "Http": values_http,
+               "MySql": values_postgres, "Kubernetes": values_kubernetes}
 
 
 def edit_ssh(t, req, f):
@@ -762,7 +830,16 @@ def edit_http(t, req, f):
         raise
 
 
-EDITORS = {"Ssh": edit_ssh, "Postgres": edit_postgres, "Http": edit_http}
+def edit_kubernetes(t, req, f):
+    # The token stays a secret:// reference, and impersonation stays off: neither is in the form.
+    o = req["options"]
+    o.update(cluster_url=f["url"], tls={**o.get("tls", {}), "mode": "Required", "verify": f["k8s_tls"] != "noverify"},
+             impersonation="Off")
+    wgreq("PUT", f"/targets/{t['id']}", json=req)
+
+
+EDITORS = {"Ssh": edit_ssh, "Postgres": edit_postgres, "Http": edit_http,
+           "MySql": edit_postgres, "Kubernetes": edit_kubernetes}
 
 
 def github_api_target(name):
@@ -794,7 +871,8 @@ def edit_form(name: str):
 def edit(request: Request, name: str, csrf: str = Form(...), description: str = Form(""),
          host: str = Form(""), port: str = Form(""), username: str = Form(""), database: str = Form(""),
          tls: str = Form("Required"), url: str = Form(""), header: str = Form("Authorization"),
-         header_prefix: str = Form(""), approval: str = Form(None)):
+         header_prefix: str = Form(""), approval: str = Form(None), cluster_url: str = Form(""),
+         k8s_tls: str = Form("verify")):
     no_github_edit(name)
     check_csrf(request, csrf)
     t = target_by_name(name)
@@ -802,13 +880,16 @@ def edit(request: Request, name: str, csrf: str = Form(...), description: str = 
     if kind not in EDITORS:
         raise HTTPException(400, "this type of service cannot be edited here")
     host, username, url, header = host.strip(), username.strip(), url.strip(), header.strip()
+    if kind == "Kubernetes":
+        url = cluster_url.strip().rstrip("/")
     check_fields(FORM_KIND[kind], host, port, username, url, header)
     if tls not in ("Required", "Preferred", "Disabled"):
         raise HTTPException(400, "Choose a TLS mode from the list.")
     req = to_request(t)
     req["description"], req["require_approval"] = description, bool(approval)
     f = {"host": host, "port": int(port or DEFAULT_PORT.get(kind, 0)), "username": username,
-         "database": database.strip(), "tls": tls, "url": url, "header": header, "prefix": header_prefix}
+         "database": database.strip(), "tls": tls, "url": url, "header": header, "prefix": header_prefix,
+         "k8s_tls": k8s_tls}
     return EDITORS[kind](t, req, f) or RedirectResponse("/", 303)
 
 
@@ -817,7 +898,7 @@ def edit(request: Request, name: str, csrf: str = Form(...), description: str = 
 # Warpgate on the backend network, and Warpgate's own login to the target. The panel never gets
 # a route to the target. Each test returns (ok, lines of plain text).
 WG_HOST = urlparse(os.environ.get("WARPGATE_URL", "https://warpgate:8888")).hostname
-WG_SSH_PORT, WG_PG_PORT = 2222, 55432
+WG_SSH_PORT, WG_PG_PORT, WG_MYSQL_PORT, WG_K8S_PORT = 2222, 55432, 33306, 8443
 TEST_SECONDS, ADD_TEST_SECONDS = 25, 8
 NOTICES = {}   # a one-line result for the Services page right after Add
 
@@ -993,7 +1074,162 @@ def test_ssh(t, seconds):
                   "with the stored password or key and ran a command."]
 
 
-TESTS = {"Ssh": test_ssh, "Postgres": test_postgres, "Http": test_http}
+def my_packet(sock):
+    head = pg_recv(sock, 4)
+    return head[3], pg_recv(sock, int.from_bytes(head[:3], "little"))
+
+
+def my_send(sock, seq, payload):
+    sock.sendall(len(payload).to_bytes(3, "little") + bytes([seq & 0xff]) + payload)
+
+
+def my_error_text(body):
+    # ERR packet: 0xff, a 2-byte code, "#" and a 5-character SQL state, then the message.
+    msg = body[9:] if body[3:4] == b"#" else body[3:]
+    return msg.decode(errors="replace")[:200] or "unknown error"
+
+
+def my_auth(plugin, password, nonce):
+    pw = password.encode()
+    if plugin == b"mysql_native_password":
+        h = hashlib.sha1(pw).digest()
+        return bytes(a ^ b for a, b in zip(h, hashlib.sha1(nonce + hashlib.sha1(h).digest()).digest()))
+    if plugin == b"caching_sha2_password":
+        h = hashlib.sha256(pw).digest()
+        return bytes(a ^ b for a, b in zip(h, hashlib.sha256(hashlib.sha256(h).digest() + nonce).digest()))
+    if plugin == b"mysql_clear_password":
+        return pw + b"\0"
+    raise ProbeError(f"Warpgate asked for the login method {plugin.decode(errors='replace')}, which this test does not support.")
+
+
+def my_select_one(ticket, database, timeout):
+    """Log in through Warpgate's MySQL listener with a ticket, over TLS as Warpgate requires,
+    and run `select 1`. The client side of the MySQL protocol, as far as this needs it."""
+    caps = (0x1 | 0x200 | 0x800 | 0x2000 | 0x8000 | 0x80000   # long password, 4.1, SSL, transactions,
+            | (0x8 if database else 0))                       # secure connection, plugin auth, [database]
+    try:
+        raw = socket.create_connection((WG_HOST, WG_MYSQL_PORT), timeout=timeout)
+        raw.settimeout(timeout)
+        seq, hello = my_packet(raw)
+        if hello[:1] == b"\xff":
+            raise ProbeError(my_error_text(hello))
+        p = hello.index(b"\0", 1) + 1 + 4                    # protocol version, server version, thread id
+        nonce = hello[p:p + 8]
+        p += 8 + 1
+        server_caps = int.from_bytes(hello[p:p + 2], "little") | int.from_bytes(hello[p + 5:p + 7], "little") << 16
+        if not server_caps & 0x800:
+            raise ProbeError("Warpgate did not offer TLS.")
+        p += 2 + 1 + 2 + 2 + 1 + 10
+        nonce += hello[p:p + 12]
+        plugin = hello[p + 13:].split(b"\0")[0] or b"mysql_native_password"
+        fixed = struct.pack("<IIB", caps, 1 << 24, 45) + bytes(23)   # 45: utf8mb4
+        my_send(raw, seq + 1, fixed)                                  # SSLRequest
+        ctx = ssl.create_default_context()
+        ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE   # Warpgate's own certificate, backend network
+        sock = ctx.wrap_socket(raw, server_hostname=WG_HOST)
+        with sock:
+            auth = my_auth(plugin, "ticket", nonce)   # the ticket is in the user name; the password is ignored
+            body = (fixed + f"ticket-{ticket}".encode() + b"\0" + bytes([len(auth)]) + auth
+                    + (database.encode() + b"\0" if database else b"") + plugin + b"\0")
+            my_send(sock, seq + 2, body)
+            while True:
+                seq, data = my_packet(sock)
+                if data[:1] == b"\x00":
+                    break
+                if data[:1] == b"\xff":
+                    raise ProbeError(my_error_text(data))
+                if data[:1] == b"\xfe":                                  # switch to another login method
+                    plugin, _, rest = data[1:].partition(b"\0")
+                    my_send(sock, seq + 1, my_auth(plugin, "ticket", rest.rstrip(b"\0")))
+                elif data[:2] == b"\x01\x04":                            # caching_sha2: send the password itself
+                    my_send(sock, seq + 1, b"ticket\0")
+                elif data[:1] != b"\x01":
+                    raise ProbeError("Warpgate sent a login answer this test does not understand.")
+            my_send(sock, 0, b"\x03select 1")
+            value, eofs = None, 0
+            while eofs < 2:   # column count, column definitions, EOF, rows, EOF
+                _, data = my_packet(sock)
+                if data[:1] == b"\xff":
+                    raise ProbeError(my_error_text(data))
+                if data[:1] == b"\xfe" and len(data) < 9:
+                    eofs += 1
+                elif eofs == 1 and value is None:
+                    value = data[1:1 + data[0]]
+            my_send(sock, 0, b"\x01")                                 # COM_QUIT
+            return value == b"1"
+    except socket.timeout:
+        raise ProbeError("timeout")
+    except (ConnectionError, ssl.SSLError, OSError, ValueError, IndexError) as e:
+        raise ProbeError(str(e) or type(e).__name__)
+
+
+def test_mysql(t, seconds):
+    o = t["options"]
+    where = f"{o['host']}:{o['port']}"
+    with probe_ticket(t, True) as ticket:
+        try:
+            ok = my_select_one(ticket, o.get("default_database_name") or "", seconds)
+        except ProbeError as e:
+            if str(e) == "timeout":
+                return False, [f"No answer within {seconds} seconds. Warpgate did not manage to log in to {where}. "
+                               "Check the address and port, and that Glovebox can reach that network (is a VPN needed?)."
+                               + (" This service needs your approval in Warpgate for every connection: approve the "
+                                  "waiting connection there and test again." if t["require_approval"] else "")]
+            return False, [f"Warpgate could not log in to the database at {where}. It reports only \"{e}\", "
+                           "for any failure on the way to the target. Likely causes: the host name or port is wrong, "
+                           "the host cannot be reached from Glovebox, the TLS mode does not match the server, or the "
+                           "user, password or database is wrong. "
+                           "The exact reason is in the Warpgate log: glovebox logs warpgate."]
+    if not ok:
+        return False, [f"Warpgate logged in to {where}, but `select 1` did not return 1."]
+    return True, [f"Warpgate logged in to the database at {where} as {o['username']} with the stored password "
+                  "and `select 1` returned 1."]
+
+
+def test_kubernetes(t, seconds):
+    """GET /api with the ticket as the bearer token, the way kubectl does in the sandbox.
+    Unlike /version, /api needs a login on most clusters, so it proves the token too."""
+    o = t["options"]
+    url = o["cluster_url"]
+    with probe_ticket(t, False) as ticket:
+        try:
+            with httpx.Client(base_url=f"https://{WG_HOST}:{WG_K8S_PORT}", verify=False, timeout=seconds,
+                              headers={"Authorization": f"Bearer ticket-{ticket}"}) as c:
+                r = c.get("/api")
+                version = c.get("/version") if r.status_code == 200 else None
+        except httpx.TimeoutException:
+            return False, [f"No answer within {seconds} seconds from {url}. Check the address, and that "
+                           "Glovebox can reach that network (is a VPN needed?)."]
+        except httpx.HTTPError as e:
+            return False, ["The test could not talk to Warpgate: " + type(e).__name__ + "."]
+    from_cluster = '"kind":"Status"' in r.text.replace(" ", "")   # the API server's own error format
+    if r.status_code == 401 and from_cluster:
+        return False, [f"{url} answered, so it was reached, but it refused the service account token "
+                       "(status 401). Check the token with Change secret. After a change, Warpgate can use "
+                       "the old token for up to 5 minutes."]
+    if r.status_code == 403 and from_cluster:
+        return False, [f"{url} accepted the token, but the account may not read /api (status 403). "
+                       "Most clusters allow that to every account; check the account's roles."]
+    if r.status_code == 401:
+        return False, ["Warpgate refused the test's own ticket. The service may have been changed while the "
+                       "test ran; test again."]
+    if r.status_code >= 500 or r.status_code == 403:
+        return False, [f"Warpgate could not get an answer from {url} (status {r.status_code}). The name may not "
+                       "resolve, the port may be closed, the certificate may not be trusted (choose Do not verify "
+                       "with Edit for a cluster with its own CA), or the host may not be reachable from Glovebox. "
+                       "The exact reason is in the Warpgate log: glovebox logs warpgate."]
+    if r.status_code != 200:
+        return False, [f"{url} answered /api with status {r.status_code}, not as a Kubernetes API server would."]
+    try:
+        v = version.json().get("gitVersion", "") if version is not None and version.status_code == 200 else ""
+    except ValueError:
+        v = ""
+    return True, [f"{url} accepted the stored service account token through Warpgate and answered /api"
+                  + (f"; it runs Kubernetes {str(v)[:40]}." if v else ".")]
+
+
+TESTS = {"Ssh": test_ssh, "Postgres": test_postgres, "Http": test_http, "MySql": test_mysql,
+         "Kubernetes": test_kubernetes}
 
 
 def test_github(api, seconds):
@@ -1045,7 +1281,7 @@ def test_service(request: Request, name: str, csrf: str = Form(...)):
 def after_add(name):
     """Right after Add: a short test that never blocks or undoes the save."""
     t = target_by_name(name)
-    if t["options"]["kind"] in ("Postgres", "Http"):
+    if t["options"]["kind"] in ("Postgres", "Http", "MySql", "Kubernetes"):
         try:
             ok, lines = run_test(t, ADD_TEST_SECONDS)
             text = f"{name} is saved. Test: {lines[0]}"
