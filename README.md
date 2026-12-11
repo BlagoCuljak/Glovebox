@@ -15,8 +15,8 @@ Four parts do the work:
 - **Warpgate** sits between the agent and your servers. It fetches the secret from OpenBao when a
   connection starts and logs in on the agent's behalf. It also records every session.
 - **The panel** (`http://127.0.0.1:8090`) is a web page for adding, changing and removing services.
-- **`glovebox claude`** or **`glovebox codex`** runs the agent in a container that can reach only Warpgate and an
-  allowlist of websites.
+- **`glovebox claude`** or **`glovebox codex`** runs the agent in a container that can reach only
+  Warpgate and an allowlist of websites.
 
 ```
  sandbox container (non-root, no capabilities, no internet, only the project folder)
@@ -80,6 +80,25 @@ A sandbox session against the demo servers. The agent types no password and hold
 
 Other commands: `glovebox list`, `glovebox panel` (addresses and passwords),
 `glovebox status`, `glovebox logs warpgate`, `glovebox help`.
+
+### Work in a code repository
+
+`glovebox claude` mounts the folder you start it in as `/work`, read-write. The agent can read and
+edit the code, run it, and make local git commits, as in a normal session. These things differ:
+
+- **Push and pull.** `github.com` is not on the allowlist and the sandbox holds no git credentials,
+  so `git push` to GitHub fails. Push from your own terminal afterwards, or register a git server
+  as an SSH service.
+- **Tools.** The image has Node, git, ssh, scp, psql, curl and jq. Add whatever else your project
+  needs to `agent/Dockerfile` and run `glovebox update`.
+- **Packages.** Installs work from npm and PyPI. Other registries are blocked until you add them
+  to `egress/allowlist.txt`.
+- **Git hooks.** `.git/hooks` is read-only, so the agent can't plant code that you would run later.
+- **Only that folder.** Nothing outside the project is visible. `glovebox` refuses to start in your
+  home folder or in the Glovebox folder.
+- **Secrets in the project.** The agent can read `.env` files in the folder, and `glovebox` warns
+  you at launch when it finds any. Glovebox protects the credentials it stores, not ones that sit
+  in the project.
 
 ## Add a service
 
@@ -163,8 +182,9 @@ dependency update, together with `tests/panel_ui.py`, which drives the panel in 
 
 - **Claude Code and Codex.** `glovebox update` rebuilds the sandbox image with the newest versions.
 - **OpenBao and Warpgate.** `compose.yaml` pins both to a version. Dependabot opens a pull request
-  when a new one is released, and CI runs the end-to-end test against it. To update by hand, raise the image tag and run `glovebox up`. Read
-  the release notes first: Warpgate is pre-1.0 and changes its API between versions.
+  when a new one is released, and CI runs the end-to-end test against it. To update by hand,
+  raise the image tag and run `glovebox up`. Read the release notes first: Warpgate is pre-1.0
+  and changes its API between versions.
 
 ## Limits
 
