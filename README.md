@@ -172,6 +172,7 @@ dependency update:
   on this machine can read them.
 - **The model provider sees what the agent sees.** The agent can also send data out through
   anything on the allowlist, including the model API. Keep `egress/allowlist.txt` short.
+  After editing it, run `docker compose restart egress` in the Glovebox folder.
 - **Whoever controls your login controls Glovebox.** Anyone who can run `docker` as you, or read
   `.env`, controls the broker. The sandboxed agent can do neither. `glovebox` refuses to mount this
   folder or your home folder.
