@@ -73,6 +73,8 @@ or "how many orders came in today in prod-db". The agent reads a generated `CLAU
 | SSH | `ssh build-box 'cmd'`, `scp`, `rsync`, `git` over SSH |
 | PostgreSQL | `psql service=prod-db` |
 | HTTP API | `curl -k -H "X-Warpgate-Ticket: $WG_TICKET_BILLING" https://warpgate:8888/path` |
+| MySQL / MariaDB | `mysql --defaults-group-suffix=_shop-db`, also `mysqldump` |
+| Kubernetes | `kubectl --context lab-cluster get pods` |
 
 A sandbox session against the demo servers. The agent types no password and holds none:
 
@@ -89,8 +91,8 @@ edit the code, run it, and make local git commits, as in a normal session. These
 - **Push and pull.** `github.com` is not on the allowlist and the sandbox holds no git credentials,
   so `git push` to GitHub fails. Push from your own terminal afterwards, or register a git server
   as an SSH service.
-- **Tools.** The image has Node, git, ssh, scp, psql, curl and jq. Add whatever else your project
-  needs to `agent/Dockerfile` and run `glovebox update`.
+- **Tools.** The image has Node, git, ssh, scp, psql, mysql, kubectl, curl and jq. Add whatever
+  else your project needs to `agent/Dockerfile` and run `glovebox update`.
 - **Packages.** Installs work from npm and PyPI. Other registries are blocked until you add them
   to `egress/allowlist.txt`.
 - **Git hooks.** `.git/hooks` is read-only, so the agent can't plant code that you would run later.
@@ -113,6 +115,11 @@ Open `http://127.0.0.1:8090` (run `glovebox panel` for the password) and choose 
 - **PostgreSQL.** Enter the host, user, password and database, and choose a TLS mode.
 - **HTTP API.** Enter the base URL, a header name such as `Authorization`, a prefix such as
   `Bearer `, and the token.
+- **MySQL / MariaDB.** Enter the host, user, password and database, and choose a TLS mode.
+- **Kubernetes.** Enter the cluster URL (the `server:` line of a kubeconfig) and a service account
+  token, for example from `kubectl create token NAME --duration=8760h`. Warpgate can't be given the
+  cluster's CA certificate, so for a cluster with its own CA, as most self-hosted ones have, choose
+  **Do not verify**. Warpgate drops the agent's impersonation headers (`kubectl --as`).
 - **Require my approval.** Tick this for sensitive services. Every connection then waits until you
   click Approve in Warpgate (`https://127.0.0.1:8888/@warpgate/admin`).
 
@@ -127,7 +134,9 @@ The host-key check for a new SSH service:
 
 ![The panel asks you to compare the server's host-key fingerprint before trusting it](docs/img/panel-trust.png)
 
-**Change secret** rotates a password, key or token. New sessions pick it up immediately.
+**Change secret** rotates a password, key or token. New sessions pick it up immediately, except
+a Kubernetes token: Warpgate keeps its connection to a cluster for up to 5 minutes and uses the
+old token until then.
 **Delete** removes the service, its secret, its pinned host key and its open tickets.
 
 Every sandbox session gets a ticket for each service, valid for 4 hours (`--ttl` to change).
@@ -141,8 +150,9 @@ Tickets are revoked when the agent exits. **Agent sessions → Revoke all** cuts
 glovebox demo
 ```
 
-This starts a password SSH server, a key-only SSH server and a PostgreSQL server, and prints what
-to enter in the panel.
+This starts a password SSH server, a key-only SSH server, a PostgreSQL server, a MariaDB server
+and a Kubernetes API server (k3s without its agent, so no privileged mode), and prints what to
+enter in the panel.
 
 ## Security, checked by a hostile-agent test
 
@@ -151,8 +161,9 @@ dependency update, together with `tests/panel_ui.py`, which drives the panel in 
 
 | Attempt | Result |
 |---|---|
-| Use SSH (password and key), scp, and PostgreSQL | works |
-| Find passwords or private keys in env, files, ssh config, or the session files | not present |
+| Use SSH (password and key), scp, PostgreSQL, MySQL and kubectl | works |
+| Act as another Kubernetes user with `kubectl --as` | header dropped |
+| Find passwords or private keys in env, files, ssh config, my.cnf, kubeconfig, or the session files | not present |
 | Reach OpenBao or the panel | name doesn't resolve (separate internal network) |
 | Reach the internet directly | no route |
 | Reach a site that isn't on the allowlist, through the proxy | 403 |
@@ -185,6 +196,8 @@ dependency update, together with `tests/panel_ui.py`, which drives the panel in 
   when a new one is released, and CI runs the end-to-end test against it. To update by hand,
   raise the image tag and run `glovebox up`. Read the release notes first: Warpgate is pre-1.0
   and changes its API between versions.
+- **Older installations.** `./install.sh` turns on Warpgate's MySQL and Kubernetes listeners in an
+  installation made before they existed. Services and secrets stay as they are.
 
 ## Limits
 
@@ -208,8 +221,12 @@ dependency update, together with `tests/panel_ui.py`, which drives the panel in 
   agent could read `.env` or use Docker, so it can't be protected.
 - **Codex's own sandbox.** If its built-in sandbox fails inside the container, run
   `glovebox codex --sandbox danger-full-access`. The Glovebox container is then the boundary.
-- **Warpgate is pre-1.0.** Update it promptly (see [Update](#update)). Only its SSH, PostgreSQL
-  and HTTP listeners are enabled.
+- **Warpgate is pre-1.0.** Update it promptly (see [Update](#update)). Only its SSH, PostgreSQL,
+  MySQL, Kubernetes and HTTP listeners are enabled.
+- **Kubernetes clusters with their own CA aren't verified.** Warpgate 0.32 has no setting for a
+  cluster's CA certificate, so it can check a cluster's certificate only if a public CA signed
+  it. Otherwise choose **Do not verify**, and keep the network between Warpgate and the cluster
+  trusted.
 
 ## Files
 
@@ -218,7 +235,7 @@ install.sh            install, uninstall, purge
 glovebox              the CLI
 compose.yaml          services and networks
 panel/app.py          the web UI (FastAPI, one file)
-agent/                sandbox image: Claude Code, Codex, ssh, psql, git
+agent/                sandbox image: Claude Code, Codex, ssh, psql, mysql, kubectl, git
 egress/allowlist.txt  domains the sandbox may reach
 openbao/bao.hcl       OpenBao config
 tests/e2e.sh          end-to-end and hostile-agent test

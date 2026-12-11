@@ -19,7 +19,7 @@ ENV = dict(line.split("=", 1) for line in (ROOT / ".env").read_text().splitlines
 PANEL = os.environ.get("PANEL") or "http://127.0.0.1:" + ENV.get("GLOVEBOX_PANEL_PORT", "8090")
 PASSWORD = os.environ.get("PANEL_PASSWORD") or ENV["PANEL_PASSWORD"]
 KEY = (ROOT / "demo/id_demo").read_text()
-NAMES = ["ui-ssh", "ui-key", "ui-pg", "ui-api", "ui-gone", "ui-slow"]
+NAMES = ["ui-ssh", "ui-key", "ui-pg", "ui-api", "ui-gone", "ui-slow", "ui-my", "ui-k8s"]
 failed = []
 
 
@@ -71,7 +71,7 @@ with sync_playwright() as p:
         pg.select_option("[name=kind]", kind)
         pg.fill("[name=name]", name)
         for k, v in fields.items():
-            if k in ("ssh_auth", "tls"):
+            if k in ("ssh_auth", "tls", "k8s_tls"):
                 pg.select_option(f"[name={k}]", v)
             else:
                 pg.fill(f"[name={k}]", v)
@@ -108,6 +108,22 @@ with sync_playwright() as p:
     typed("url", "api.example.com", "Start with https://", "url: no scheme")
     typed("url", "https://api.example.com", None, "url: https URL is accepted")
     typed("header", "X Api:Key", "Not allowed in a header name", "header: space and colon")
+    pg.select_option("[name=kind]", "mysql")
+    check("MySQL: port 3306 is suggested and the database field shows",
+          pg.get_attribute("[name=port]", "placeholder") == "3306" and pg.is_visible("[name=database]"))
+    typed("host", "mysql://db.example.com", "without mysql://", "MySQL host: scheme")
+    typed("host", "db.example.com", None, "MySQL host: accepted")
+    pg.select_option("[name=kind]", "kubernetes")
+    check("Kubernetes: hidden host and username no longer block",
+          not pg.is_visible("[name=host]") and valid("host") and valid("username"))
+    typed("cluster_url", "k8s.example.com:6443", "Start with https://", "cluster URL: no scheme")
+    typed("cluster_url", "http://k8s.example.com", "Start with https://", "cluster URL: http")
+    typed("cluster_url", "https://k8s.example.com:6443", None, "cluster URL: accepted")
+    typed("secret", "Bearer abc.def", 'without "Bearer "', "token: with Bearer in front")
+    typed("secret", "apiVersion: v1\nkind: Config\n", "kubeconfig", "token: a whole kubeconfig")
+    typed("secret", "abc def", "cannot contain spaces", "token: with a space")
+    typed("secret", KEY, "private key", "token: a private key")
+    typed("secret", "eyJhbGciOi.abc.def", None, "token: accepted")
 
     pg.goto(PANEL + "/add")
     pg.click("button.primary")
@@ -157,6 +173,12 @@ with sync_playwright() as p:
     add("ui-api", "http", "token-123", url="https://example.com")
     listed = services()
     check("key, PostgreSQL and HTTP services are listed", {"ui-key", "ui-pg", "ui-api"} <= set(listed), str(listed))
+    add("ui-my", "mysql", "demo-mysql-S3cret", host="demo-mysql", port="3306", username="app",
+        database="app", tls="Disabled")
+    add("ui-k8s", "kubernetes", "demo-k8s-S3cret", cluster_url="https://demo-k8s:6443", k8s_tls="noverify")
+    rows = pg.inner_text("table")
+    check("MySQL and Kubernetes services are listed with their targets",
+          "app@demo-mysql:3306" in rows and "https://demo-k8s:6443" in rows, rows[-300:])
 
     pg.goto(PANEL + "/rotate/ui-ssh")
     check("change secret: asks for a password", "New password" in pg.inner_text("body"))
@@ -167,6 +189,13 @@ with sync_playwright() as p:
     pg.click("button.primary")
     pg.wait_for_load_state()
     check("change secret: saved", pg.url.rstrip("/") == PANEL and "ui-key" in pg.inner_text("body"), pg.url)
+    pg.goto(PANEL + "/rotate/ui-k8s")
+    check("change secret: asks for a service account token", "New service account token" in pg.inner_text("body"))
+    typed("secret", "Bearer abc", 'without "Bearer "', "change secret: Bearer in front of a token")
+    pg.fill("[name=secret]", "demo-k8s-S3cret")
+    pg.click("button.primary")
+    pg.wait_for_load_state()
+    check("change secret: Kubernetes token saved", pg.url.rstrip("/") == PANEL, pg.url)
 
     print("-- the server checks too, for requests that skip the browser")
     token = csrf()
@@ -182,13 +211,18 @@ with sync_playwright() as p:
         ("port out of range", {"name": "ui-x", "port": "99999"}, "1 to 65535"),
         ("password as key", {"name": "ui-x", "ssh_auth": "key"}, "not a private key"),
         ("URL without scheme", {"name": "ui-x", "kind": "http", "url": "example.com"}, "https://"),
+        ("MySQL host with a scheme", {"name": "ui-x", "kind": "mysql", "host": "mysql://h"}, "name or IP address"),
+        ("cluster URL without https", {"name": "ui-x", "kind": "kubernetes", "cluster_url": "k8s.example.com"},
+         "must start with https://"),
+        ("token with Bearer", {"name": "ui-x", "kind": "kubernetes", "cluster_url": "https://k8s.example.com",
+                               "secret": "Bearer abc"}, "service account token"),
     ]:
         status, ctype, text = post(**form)
         check(f"server rejects: {what}", status == 400 and "text/html" in ctype and expect in text, f"{status} {text[-300:]}")
     check("rejected requests saved nothing", "ui-x" not in services())
 
     print("-- delete")
-    for n in ["ui-ssh", "ui-key", "ui-pg", "ui-api"]:
+    for n in ["ui-ssh", "ui-key", "ui-pg", "ui-api", "ui-my", "ui-k8s"]:
         pg.goto(PANEL + "/")
         pg.locator(f"form[action='/delete/{n}'] button").click()
         pg.wait_for_load_state()
