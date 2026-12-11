@@ -56,6 +56,7 @@ cd ~/projects/myapp
 glovebox claude                  # Claude Code in the sandbox, with all your services
 glovebox codex                   # Codex in the sandbox
 glovebox --services prod-db claude   # only some services
+glovebox init                    # write a .glovebox file that fixes this folder's services
 glovebox --no-services claude    # sandbox with no services
 glovebox run bash                # a shell in the sandbox, to look around
 ```
@@ -100,6 +101,36 @@ edit the code, run it, and make local git commits, as in a normal session. These
   you at launch when it finds any. Glovebox protects the credentials it stores, not ones that sit
   in the project.
 
+### Services per project
+
+Put a `.glovebox` file in the project folder, and `glovebox claude` there gets only the services
+it names, with no `--services`. `glovebox init` writes one that lists your current services. Edit
+it from your own terminal:
+
+```
+# services this project's agents may use
+services = build-box, prod-db
+ttl = 60
+```
+
+- **Keys.** `services` is a list of service names, separated by commas. An empty value means no
+  services, and leaving the key out means all of them. `ttl` is the ticket lifetime in minutes, 5
+  to 240. Lines starting with `#`, and anything after a `#`, are comments. Any other key stops the
+  launch with a message.
+- **Order of precedence.** `--services`, `--no-services` and `--ttl` win over the file, and the
+  file wins over the default of all services.
+- **Unknown names.** If the file names a service that isn't in the panel, `glovebox` stops and
+  lists the ones that are.
+- **Every launch says what it chose**, for example
+  `services: build-box, prod-db (from /home/you/app/.glovebox)`.
+- **The agent can't widen its own access.** The file lives in a folder the agent can write to, so
+  `glovebox` mounts it read-only in the sandbox, like `.git/hooks`. The agent can't edit, replace,
+  rename or delete it. If there is no file, the agent could create one, but a file can only name
+  some of the services (the default is all of them) and its `ttl` is capped at the default of 240,
+  so a new file can narrow access and never widen it. A `.glovebox` that is a link or a folder is
+  refused. A file that arrives with a cloned repository is covered by the same rules, and the
+  launch line shows what it chose.
+
 ## Add a service
 
 Open `http://127.0.0.1:8090` (run `glovebox panel` for the password) and choose **Add service**:
@@ -143,6 +174,36 @@ glovebox demo
 
 This starts a password SSH server, a key-only SSH server and a PostgreSQL server, and prints what
 to enter in the panel.
+
+## Back up and restore
+
+```sh
+glovebox backup                      # glovebox-backup-YYYYMMDD-HHMMSS.tar.gz here, mode 600
+glovebox backup --encrypt my.enc     # encrypted with a passphrase
+glovebox restore glovebox-backup-20260101-120000.tar.gz
+```
+
+A backup holds the OpenBao data and its unseal key, Warpgate's data (services, host keys, tickets,
+session recordings) and `.env`. That is **every secret in recoverable form**, so treat the file
+like the secrets themselves. Without `--encrypt` it is a plain `.tar.gz`. With `--encrypt`,
+`openssl enc` encrypts it (AES-256-CBC, PBKDF2, 600000 rounds). `glovebox` asks for the passphrase
+twice, or reads it from `GLOVEBOX_BACKUP_PASSPHRASE`; it is never put on a command line.
+
+- **Options.** `--with-logins` adds the sandbox's home, with the Claude and Codex logins, which are
+  left out by default because you can log in again. `--no-recordings` leaves out Warpgate's
+  session recordings (the `recordings` folder), which can be large.
+- **Consistent copy.** `glovebox` stops the panel, Warpgate and OpenBao while it copies the
+  volumes, then starts them again, also if the backup fails. It refuses while a sandbox session is
+  running. Backups are read through a short-lived container with no network.
+- **Restore** replaces all services and secrets of this installation with the ones in the file,
+  so it asks you to type `yes` (or pass `--yes`). It checks the archive first and changes nothing
+  if the file is damaged or the passphrase is wrong. It then stops the stack, replaces the
+  volumes and `.env` (the old one stays as `.env.before-restore`), starts everything, cancels
+  tickets that were open at backup time, and prints how many services came back.
+- **On another machine,** run `./install.sh`, then `glovebox restore FILE`. The restored `.env`
+  brings the passwords of the backup, but this copy keeps its own project name and ports.
+- **Versions.** The archive records the OpenBao and Warpgate versions from `compose.yaml`.
+  Restore warns if this installation runs older ones.
 
 ## Security, checked by a hostile-agent test
 
@@ -223,6 +284,8 @@ egress/allowlist.txt  domains the sandbox may reach
 openbao/bao.hcl       OpenBao config
 tests/e2e.sh          end-to-end and hostile-agent test
 tests/panel_ui.py     browser test of the panel
+tests/cli.sh          test of .glovebox, glovebox init, backup and restore
+.glovebox             per-project services file; lives in your project, not here
 tests/devstack.sh     start a second, separate copy for development
 .github/              CI (shellcheck, gitleaks, osv-scanner, e2e) and Dependabot
 docs/img/             README images; how-it-works.html is the GIF's source

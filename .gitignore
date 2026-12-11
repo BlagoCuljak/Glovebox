@@ -2,3 +2,4 @@
 demo/
 *.pyc
 compose.local.yaml
+glovebox-backup-*
