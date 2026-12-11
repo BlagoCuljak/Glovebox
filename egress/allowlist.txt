@@ -1,8 +1,10 @@
 # One domain per line. A leading dot also matches subdomains.
 # Each entry is a possible exfiltration path: keep it short.
-# Claude Code
+# Claude Code (https://code.claude.com/docs/en/network-config)
 api.anthropic.com
 claude.ai
+claude.com
+platform.claude.com
 console.anthropic.com
 statsig.anthropic.com
 # Codex (OpenAI)

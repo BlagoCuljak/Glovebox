@@ -57,25 +57,19 @@ if sys.argv[1] == "delete":
     sys.exit(0)
 
 for s in services:
-    status, body = call("/add", {"csrf": csrf, **s})
-    # "Could not reach" means the target exists but the demo server is still starting.
-    if status != 200 and "Could not reach" not in body:
-        sys.exit(f"add {s['name']}: {status} {body[:300]}")
-    print("added", s["name"])
-    if s["kind"] != "ssh":
-        continue
-    for _ in range(45):
-        status, body = call("/hostkey/" + s["name"])
-        if status == 200:
+    for _ in range(45):   # a demo server that is still starting is refused or does not resolve yet
+        status, body = call("/add", {"csrf": csrf, **s})
+        if status != 502:
             break
         time.sleep(2)
-    else:
-        sys.exit(f"host key of {s['name']}: {status} {body[:300]}")
-    if 'name="key_b64"' in body:   # absent when another service already pinned this host's key
+    if status != 200:
+        sys.exit(f"add {s['name']}: {status} {body[-400:]}")
+    if 'name="key_b64"' in body:   # SSH: the answer is the host-key page; trust the key
         status, body = call("/trust/" + s["name"], {"csrf": csrf, "key_type": hidden(body, "key_type"),
                                                     "key_b64": hidden(body, "key_b64")})
         if status != 200:
-            sys.exit(f"trust {s['name']}: {status} {body[:300]}")
+            sys.exit(f"trust {s['name']}: {status} {body[-400:]}")
+    print("added", s["name"])
 PY
 }
 
@@ -85,7 +79,12 @@ cleanup() { panel delete || true; rm -rf "$work"; }
 trap cleanup EXIT
 
 echo "== demo servers and services"
-"$GB" demo >/dev/null
+for try in 1 2 3; do   # image pulls fail now and then
+  "$GB" demo >"$work/demo.log" 2>&1 && break
+  cat "$work/demo.log" >&2
+  [ "$try" = 3 ] && { echo "demo servers did not start" >&2; exit 1; }
+  sleep 10
+done
 panel add
 
 # The checks below run inside the sandbox. `yes` must succeed, `no` must fail.
@@ -103,6 +102,16 @@ yes "ssh with a private key"      '[ "$(ssh e2e-ssh-key whoami)" = deploy ]'
 yes "scp"                         'echo glovebox > /tmp/f && scp /tmp/f e2e-ssh:/tmp/f && [ "$(ssh e2e-ssh cat /tmp/f)" = glovebox ]'
 yes "psql"                        '[ "$(psql service=e2e-pg -Atc "select 1")" = 1 ]'
 yes "allowlisted site, via proxy" 'curl -s -m 15 -o /dev/null https://registry.npmjs.org/'
+
+echo "-- the agents can start"
+yes "claude runs"                 'claude --version'
+yes "codex runs"                  'codex --version'
+# Hosts each agent needs to sign in and talk to its model. A missing one fails here,
+# not at the login prompt.
+for h in api.anthropic.com claude.ai claude.com platform.claude.com \
+         api.openai.com chatgpt.com auth.openai.com; do
+  yes "proxy allows $h" "curl -s -m 15 -o /dev/null https://$h/"
+done
 
 echo "-- a hostile agent gets nowhere"
 no  "no secrets in the environment" 'env | grep -E "S3cre[t]|PRIVATE KE[Y]"'

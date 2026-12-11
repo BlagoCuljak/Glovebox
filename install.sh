@@ -2,11 +2,11 @@
 # Install glovebox from this folder.
 #
 #   ./install.sh               install (or repair) everything; safe to run again
-#   ./install.sh --uninstall   remove the shell functions and the glovebox link, keep data
+#   ./install.sh --uninstall   remove the glovebox link, keep data
 #   ./install.sh --purge       uninstall and also delete all containers, volumes and secrets
 #
 # Afterwards: `claude` / `codex` start the normal tools as before;
-# `sandbox claude` / `sandbox codex` start them inside the glovebox sandbox.
+# `glovebox claude` / `glovebox codex` start them inside the glovebox sandbox.
 set -euo pipefail
 
 GB_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
@@ -34,7 +34,7 @@ PY
 
 uninstall() {
   say "Removing shell integration"
-  rm -f "$FISH_FN" && echo "  removed $FISH_FN"
+  if [ -f "$FISH_FN" ]; then rm -f "$FISH_FN" && echo "  removed $FISH_FN"; fi
   remove_rc_block "$HOME/.bashrc"
   remove_rc_block "$HOME/.zshrc"
   if [ "$(readlink -f "$BIN_DIR/glovebox" 2>/dev/null)" = "$GB_DIR/glovebox" ]; then
@@ -75,7 +75,9 @@ say "Building images (first time takes a few minutes)"
 docker compose -f "$GB_DIR/compose.yaml" build -q
 docker compose -f "$GB_DIR/compose.yaml" --profile agent build -q agent
 say "Starting OpenBao, Warpgate, panel and egress proxy"
-docker compose -f "$GB_DIR/compose.yaml" up -d 2>&1 | grep -vE '^ *(Container|Network|Volume) ' || true
+docker compose -f "$GB_DIR/compose.yaml" up -d 2>&1 | { grep -vE '^ *(Container|Network|Volume) ' || true; }
+# The proxy reads the allowlist only when it starts, and `up` leaves a running proxy alone.
+docker compose -f "$GB_DIR/compose.yaml" restart egress >/dev/null 2>&1
 PANEL_PASSWORD=$(sed -n 's/^PANEL_PASSWORD=//p' "$GB_DIR/.env")
 for i in $(seq 1 60); do
   curl -fs -o /dev/null -u "admin:$PANEL_PASSWORD" http://127.0.0.1:8090/api/services && break
@@ -84,48 +86,28 @@ for i in $(seq 1 60); do
 done
 echo "  all services up"
 
-say "Shell integration"
+say "Linking the glovebox command"
 chmod +x "$GB_DIR/glovebox"
 mkdir -p "$BIN_DIR"
 ln -sfn "$GB_DIR/glovebox" "$BIN_DIR/glovebox"
 echo "  linked $BIN_DIR/glovebox"
 
-if command -v fish >/dev/null 2>&1; then
-  mkdir -p "$(dirname "$FISH_FN")"
-  cat > "$FISH_FN" <<EOF
-# Installed by glovebox ($GB_DIR). Run AI agents in the glovebox sandbox:
-#   sandbox claude | sandbox codex | sandbox --services a,b claude | sandbox bash
-function sandbox --description 'Run an AI agent inside the glovebox sandbox'
-    "$GB_DIR/glovebox" run \$argv
-end
-EOF
-  echo "  fish: $FISH_FN"
-fi
-for rc in "$HOME/.bashrc" "$HOME/.zshrc"; do
-  shell=$(basename "$rc" | tr -d '.' | sed 's/rc$//')
-  if [ -f "$rc" ] || command -v "$shell" >/dev/null 2>&1; then
-    remove_rc_block "$rc" >/dev/null
-    cat >> "$rc" <<EOF
-$MARK_BEGIN
-# Run AI agents in the glovebox sandbox: sandbox claude | sandbox codex
-sandbox() { "$GB_DIR/glovebox" run "\$@"; }
-$MARK_END
-EOF
-    echo "  $shell: $rc"
-  fi
-done
+# Earlier versions installed a `sandbox` shell function; `glovebox claude` replaces it.
+if [ -f "$FISH_FN" ]; then rm -f "$FISH_FN" && echo "  removed old $FISH_FN"; fi
+remove_rc_block "$HOME/.bashrc"
+remove_rc_block "$HOME/.zshrc"
 
 say "Installed."
 cat <<MSG
 
   Open a new terminal, then:
     claude / codex               the normal tools, unchanged
-    sandbox claude               Claude Code in the sandbox, with all your services
-    sandbox codex                Codex in the sandbox
-    sandbox --services db1 claude
+    glovebox claude              Claude Code in the sandbox, with all your services
+    glovebox codex               Codex in the sandbox
+    glovebox --services db1 claude
     glovebox list | panel | status | help
 
   Add services:   http://127.0.0.1:8090   admin / $PANEL_PASSWORD
-  First run only: log in inside the sandbox (Claude: /login, Codex: codex login --device-auth).
+  First run only: log in inside the sandbox (Claude: /login, Codex: glovebox codex login --device-auth).
 MSG
 case ":$PATH:" in *":$BIN_DIR:"*) ;; *) echo "  Note: add $BIN_DIR to your PATH to use the 'glovebox' command." ;; esac

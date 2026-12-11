@@ -15,7 +15,7 @@ Four parts do the work:
 - **Warpgate** sits between the agent and your servers. It fetches the secret from OpenBao when a
   connection starts and logs in on the agent's behalf. It also records every session.
 - **The panel** (`http://127.0.0.1:8090`) is a web page for adding, changing and removing services.
-- **`sandbox`** runs Claude Code or Codex in a container that can reach only Warpgate and an
+- **`glovebox claude`** or **`glovebox codex`** runs the agent in a container that can reach only Warpgate and an
   allowlist of websites.
 
 ```
@@ -42,9 +42,8 @@ The installer:
 - generates secrets into `.env`
 - builds and starts everything
 - links the `glovebox` command into `~/.local/bin`
-- adds a `sandbox` shell function for fish, bash and zsh
 
-Running it again is safe. `./install.sh --uninstall` removes the shell integration;
+Running it again is safe. `./install.sh --uninstall` removes the `glovebox` link;
 `./install.sh --purge` also deletes containers, data and secrets.
 
 ## Use
@@ -54,15 +53,15 @@ claude                           # the normal Claude Code, unchanged
 codex                            # the normal Codex, unchanged
 
 cd ~/projects/myapp
-sandbox claude                   # Claude Code in the sandbox, with all your services
-sandbox codex                    # Codex in the sandbox
-sandbox --services prod-db claude    # only some services
-sandbox --no-services claude     # sandbox with no services
-sandbox bash                     # a shell in the sandbox, to look around
+glovebox claude                  # Claude Code in the sandbox, with all your services
+glovebox codex                   # Codex in the sandbox
+glovebox --services prod-db claude   # only some services
+glovebox --no-services claude    # sandbox with no services
+glovebox run bash                # a shell in the sandbox, to look around
 ```
 
 The first time, log in inside the sandbox: `/login` in Claude Code, or
-`sandbox codex login --device-auth` for Codex. The login is kept in the sandbox's own volume,
+`glovebox codex login --device-auth` for Codex. The login is kept in the sandbox's own volume,
 separate from your normal one.
 
 Then prompt as usual and refer to services by name, for example "check disk usage on build-box"
@@ -98,6 +97,13 @@ Open `http://127.0.0.1:8090` (run `glovebox panel` for the password) and choose 
 - **Require my approval.** Tick this for sensitive services. Every connection then waits until you
   click Approve in Warpgate (`https://127.0.0.1:8888/@warpgate/admin`).
 
+The form checks each field while you type and says what is wrong before anything is sent:
+
+![The Add service form flags a name with capitals, a host with http://, a port out of range and a key pasted as a password](docs/img/panel-validation.png)
+
+If the server can't be reached, the panel says why and saves nothing, so you can correct the form
+and save again.
+
 The host-key check for a new SSH service:
 
 ![The panel asks you to compare the server's host-key fingerprint before trusting it](docs/img/panel-trust.png)
@@ -105,7 +111,7 @@ The host-key check for a new SSH service:
 **Change secret** rotates a password, key or token. New sessions pick it up immediately.
 **Delete** removes the service, its secret, its pinned host key and its open tickets.
 
-Every `sandbox` session gets a ticket for each service, valid for 4 hours (`--ttl` to change).
+Every sandbox session gets a ticket for each service, valid for 4 hours (`--ttl` to change).
 Tickets are revoked when the agent exits. **Agent sessions → Revoke all** cuts access immediately.
 
 ![The Agent sessions page lists one ticket per service, each with a Revoke button](docs/img/panel-sessions.png)
@@ -122,7 +128,7 @@ to enter in the panel.
 ## Security, checked by a hostile-agent test
 
 `tests/e2e.sh` makes these attempts inside the sandbox. CI runs it on every push and on every
-dependency update:
+dependency update, together with `tests/panel_ui.py`, which drives the panel in a browser:
 
 | Attempt | Result |
 |---|---|
@@ -173,13 +179,15 @@ dependency update:
   on this machine can read them.
 - **The model provider sees what the agent sees.** The agent can also send data out through
   anything on the allowlist, including the model API. Keep `egress/allowlist.txt` short.
+  After editing it, run `./install.sh` again, or `docker compose restart egress` in the Glovebox
+  folder; the proxy reads the file only when it starts.
 - **Whoever controls your login controls Glovebox.** Anyone who can run `docker` as you, or read
-  `.env`, controls the broker. The sandboxed agent can do neither. `sandbox` refuses to mount this
+  `.env`, controls the broker. The sandboxed agent can do neither. `glovebox` refuses to mount this
   folder or your home folder.
 - **Agents running outside the sandbox can't use services.** That's deliberate. An unsandboxed
   agent could read `.env` or use Docker, so it can't be protected.
 - **Codex's own sandbox.** If its built-in sandbox fails inside the container, run
-  `sandbox codex --sandbox danger-full-access`. The Glovebox container is then the boundary.
+  `glovebox codex --sandbox danger-full-access`. The Glovebox container is then the boundary.
 - **Warpgate is pre-1.0.** Update it promptly (see [Update](#update)). Only its SSH, PostgreSQL
   and HTTP listeners are enabled.
 
@@ -187,13 +195,14 @@ dependency update:
 
 ```
 install.sh            install, uninstall, purge
-glovebox              the CLI (sandbox = glovebox run)
+glovebox              the CLI
 compose.yaml          services and networks
 panel/app.py          the web UI (FastAPI, one file)
 agent/                sandbox image: Claude Code, Codex, ssh, psql, git
 egress/allowlist.txt  domains the sandbox may reach
 openbao/bao.hcl       OpenBao config
 tests/e2e.sh          end-to-end and hostile-agent test
+tests/panel_ui.py     browser test of the panel
 .github/              CI (shellcheck, gitleaks, osv-scanner, e2e) and Dependabot
 docs/img/             README images; how-it-works.html is the GIF's source
 ```

@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # glovebox: let AI agents use your servers without ever touching the credentials.
 #
-#   glovebox run [options] [--] COMMAND [ARGS...]   run COMMAND (claude, codex, bash...) in the sandbox
+#   glovebox claude [ARGS...]      Claude Code in the sandbox, with all your services
+#   glovebox codex [ARGS...]       Codex in the sandbox
+#   glovebox [options] claude|codex [ARGS...]
+#   glovebox run [options] [--] COMMAND [ARGS...]   any other command in the sandbox, e.g. bash
 #       --services a,b     only these services (default: all services in the panel)
 #       --no-services      no services at all
 #       --ttl MINUTES      ticket lifetime (default 240)
@@ -11,8 +14,6 @@
 #   glovebox up | down | status | logs [service]
 #   glovebox demo                  start demo SSH (password + key) and PostgreSQL servers to try it
 #   glovebox update                rebuild the sandbox image (newer Claude Code / Codex)
-#
-# The `sandbox` shell function is `glovebox run`: `sandbox claude`, `sandbox codex`.
 set -euo pipefail
 
 GB_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
@@ -67,7 +68,7 @@ cmd_run() {
       *) break ;;
     esac
   done
-  [ $# -gt 0 ] || die "what should run? e.g. sandbox claude, sandbox codex"
+  [ $# -gt 0 ] || die "what should run? e.g. glovebox claude, glovebox codex, glovebox run bash"
 
   case "$workdir" in
     "$GB_DIR"|"$GB_DIR"/*|"$HOME"|/) die "refusing to mount $workdir into the sandbox; cd into a project folder" ;;
@@ -86,7 +87,9 @@ cmd_run() {
   resp=$(panel_curl -H 'Content-Type: application/json' -d "$body" "$PANEL/api/sessions")
   sid=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["session"])' "$resp")
   sess="$STATE_ROOT/$sid"
-  mkdir -p "$sess" && chmod 700 "$STATE_ROOT" "$sess"
+  # The parent keeps other users on this machine out. The session folder itself must be
+  # readable by the sandbox user (uid 1000), which is not always your uid.
+  mkdir -p "$sess" && chmod 700 "$STATE_ROOT" && chmod 755 "$sess"
   # shellcheck disable=SC2064
   trap "panel_curl -X DELETE '$PANEL/api/sessions/$sid' >/dev/null 2>&1 || echo 'glovebox: could not revoke $sid; revoke it in the panel' >&2; rm -rf '$sess'" EXIT
 
@@ -137,13 +140,14 @@ PY
 
 case "${1:-help}" in
   run) shift; cmd_run "$@" ;;
+  claude|codex|--services|--no-services|--ttl|--workdir) cmd_run "$@" ;;
   list) cmd_list ;;
   panel) cmd_panel ;;
   up) compose up -d ;;
   demo)
     mkdir -p "$GB_DIR/demo"
     [ -f "$GB_DIR/demo/id_demo" ] || ssh-keygen -q -t ed25519 -N '' -C glovebox-demo -f "$GB_DIR/demo/id_demo"
-    compose --profile demo up -d 2>&1 | grep -vE '^ *(Container|Network|Volume) ' || true
+    compose --profile demo up -d 2>&1 | { grep -vE '^ *(Container|Network|Volume) ' || true; }
     cat <<MSG
 Demo servers are running. Add them in the panel (http://127.0.0.1:8090 -> Add service):
   demo-ssh      SSH         host demo-ssh      port 2222  user demo    password demo-ssh-S3cret
