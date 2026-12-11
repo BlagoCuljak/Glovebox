@@ -41,6 +41,8 @@ PREFIX = "targets"
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,40}$")
 CSRF_KEY = hashlib.sha256(("csrf:" + PANEL_PASSWORD).encode()).digest()
 
+# Warpgate gives up on an SSH handshake after 30 seconds; wait a little longer for its answer.
+HOST_KEY_SECONDS = 45
 wg = httpx.Client(base_url=WG, verify=False, timeout=30,
                   headers={"X-Warpgate-Token": WG_TOKEN})
 bao = httpx.Client(base_url=BAO + "/v1", timeout=30)
@@ -63,7 +65,12 @@ def baoreq(method, path, **kw):
 
 
 def wgreq(method, path, ok=(200, 201, 204), **kw):
-    r = wg.request(method, path, **kw)
+    try:
+        r = wg.request(method, path, **kw)
+    except httpx.TimeoutException:
+        raise HTTPException(504, f"Warpgate {method} {path}: timed out")
+    except httpx.HTTPError as e:
+        raise HTTPException(502, f"Warpgate {method} {path}: {type(e).__name__}")
     if r.status_code not in ok:
         raise HTTPException(502, f"Warpgate {method} {path}: {r.status_code} {r.text[:300]}")
     return r.json() if r.content and "json" in r.headers.get("content-type", "") else None
@@ -585,7 +592,7 @@ def remove_target(t, forget_host=True):
 def trust_page(t, **extra):
     o = t["options"]
     try:
-        k = wgreq("POST", "/ssh/check-host-key", json={"target_id": t["id"]})
+        k = wgreq("POST", "/ssh/check-host-key", json={"target_id": t["id"]}, timeout=HOST_KEY_SECONDS)
     except HTTPException as e:
         raise HTTPException(502, explain_unreachable(o, str(e.detail)))
     kt, kb = k["remote_key_type"], k["remote_key_base64"]
@@ -946,7 +953,7 @@ def test_ssh(t, seconds):
     o = t["options"]
     where = f"{o['host']}:{o['port']}"
     try:
-        k = wgreq("POST", "/ssh/check-host-key", json={"target_id": t["id"]})
+        k = wgreq("POST", "/ssh/check-host-key", json={"target_id": t["id"]}, timeout=HOST_KEY_SECONDS)
     except HTTPException as e:
         return False, [explain_unreachable(o, str(e.detail))]
     pinned = [kh for kh in known_hosts(o["host"], o["port"]) if kh["key_type"] == k["remote_key_type"]]
