@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # glovebox: let AI agents use your servers without ever touching the credentials.
 #
-#   glovebox run [options] [--] COMMAND [ARGS...]   run COMMAND (claude, codex, bash...) in the sandbox
+#   glovebox claude [ARGS...]      Claude Code in the sandbox, with all your services
+#   glovebox codex [ARGS...]       Codex in the sandbox
+#   glovebox [options] claude|codex [ARGS...]
+#   glovebox run [options] [--] COMMAND [ARGS...]   any other command in the sandbox, e.g. bash
 #       --services a,b     only these services (default: all services in the panel)
 #       --no-services      no services at all
 #       --ttl MINUTES      ticket lifetime (default 240)
@@ -11,8 +14,6 @@
 #   glovebox up | down | status | logs [service]
 #   glovebox demo                  start demo SSH (password + key) and PostgreSQL servers to try it
 #   glovebox update                rebuild the sandbox image (newer Claude Code / Codex)
-#
-# The `sandbox` shell function is `glovebox run`: `sandbox claude`, `sandbox codex`.
 set -euo pipefail
 
 GB_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
@@ -67,7 +68,7 @@ cmd_run() {
       *) break ;;
     esac
   done
-  [ $# -gt 0 ] || die "what should run? e.g. sandbox claude, sandbox codex"
+  [ $# -gt 0 ] || die "what should run? e.g. glovebox claude, glovebox codex, glovebox run bash"
 
   case "$workdir" in
     "$GB_DIR"|"$GB_DIR"/*|"$HOME"|/) die "refusing to mount $workdir into the sandbox; cd into a project folder" ;;
@@ -137,6 +138,7 @@ PY
 
 case "${1:-help}" in
   run) shift; cmd_run "$@" ;;
+  claude|codex|--services|--no-services|--ttl|--workdir) cmd_run "$@" ;;
   list) cmd_list ;;
   panel) cmd_panel ;;
   up) compose up -d ;;

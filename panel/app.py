@@ -260,7 +260,7 @@ ROTATE = """{% extends "base" %}{% block body %}
 
 SESSIONS = """{% extends "base" %}{% block body %}
 <h1>Agent sessions</h1>
-<p class="muted">Start agents with <code>sandbox claude</code> or <code>sandbox --services a,b claude</code>. Each session gets one ticket per service; they expire on their own and are revoked when the agent exits.</p>
+<p class="muted">Start agents with <code>glovebox claude</code> or <code>glovebox --services a,b claude</code>. Each session gets one ticket per service; they expire on their own and are revoked when the agent exits.</p>
 <form method="post" action="/revoke-all" onsubmit="return confirm('Revoke every agent ticket?')"><input type="hidden" name="csrf" value="{{csrf}}">
 <button class="danger">Revoke all agent access now</button></form>
 <table><tr><th>Session</th><th>Service</th><th>Created</th><th>Expires</th><th></th></tr>

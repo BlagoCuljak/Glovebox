@@ -95,7 +95,7 @@ services:
       outside: {}
     restart: unless-stopped
 
-  # ---- the AI agent sandbox; started by `glovebox run` / `sandbox`, never by `up` ----
+  # ---- the AI agent sandbox; started by `glovebox claude|codex|run`, never by `up` ----
   agent:
     profiles: [agent]
     build: ./agent
