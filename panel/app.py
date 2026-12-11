@@ -17,9 +17,11 @@ from pathlib import Path
 
 import httpx
 from fastapi import Depends, FastAPI, Form, HTTPException, Request
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from jinja2 import Environment, DictLoader, select_autoescape
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 BAO = os.environ.get("BAO_ADDR", "http://openbao:8200")
 WG = os.environ.get("WARPGATE_URL", "https://warpgate:8888") + "/@warpgate/admin/api"
@@ -211,7 +213,8 @@ INDEX = """{% extends "base" %}{% block body %}
 ADD = """{% extends "base" %}{% block body %}
 <h1>Add service</h1>
 <form method="post" action="/add" class="card"><input type="hidden" name="csrf" value="{{csrf}}">
-<label>Name (what the agent uses, e.g. <code>prod-db</code>)</label><input name="name" required pattern="[a-z0-9][a-z0-9-]*">
+<label>Name (what the agent uses, e.g. <code>prod-db</code>). Lowercase letters, digits and dashes.</label>
+<input name="name" required maxlength="41" pattern="[a-z0-9][a-z0-9\\-]*" title="Lowercase letters, digits and dashes, starting with a letter or digit" autocapitalize="none" spellcheck="false">
 <label>Type</label><select name="kind" id="kind" onchange="sw()">
 <option value="ssh">SSH server</option><option value="postgres">PostgreSQL</option><option value="http">HTTP API</option></select>
 <label>Description (shown to you and the agent)</label><input name="description">
@@ -268,7 +271,14 @@ SESSIONS = """{% extends "base" %}{% block body %}
 <td><form class="inline" method="post" action="/revoke/{{t.id}}"><input type="hidden" name="csrf" value="{{csrf}}"><button class="danger">Revoke</button></form></td></tr>
 {% else %}<tr><td colspan="5" class="muted">No active agent tickets.</td></tr>{% endfor %}</table>{% endblock %}"""
 
-env = Environment(loader=DictLoader({"base": BASE, "index": INDEX, "add": ADD, "trust": TRUST,
+ERROR = """{% extends "base" %}{% block body %}
+<h1>That didn't work</h1>
+<div class="card warn"><p>{{message}}</p>
+<p><button class="primary" onclick="history.back()">Back to the form</button></p>
+<p class="muted">Your entries are still there. Paste the secret again if the field is empty.</p></div>
+{% endblock %}"""
+
+env = Environment(loader=DictLoader({"error": ERROR, "base": BASE, "index": INDEX, "add": ADD, "trust": TRUST,
                                      "rotate": ROTATE, "sessions": SESSIONS}),
                   autoescape=select_autoescape(default=True))
 
@@ -281,6 +291,22 @@ def page(tpl, **ctx):
 
 # ---------------------------------------------------------------- app
 app = FastAPI(dependencies=[Depends(auth)], docs_url=None, redoc_url=None, openapi_url=None)
+
+
+MESSAGES = {"name: lowercase letters, digits and dashes":
+            "The name may contain only lowercase letters, digits and dashes, and must start with a "
+            "letter or digit. For example: prod-db.",
+            "a service with that name exists": "A service with that name already exists. Choose another name."}
+
+
+@app.exception_handler(StarletteHTTPException)
+async def html_errors(request: Request, exc: StarletteHTTPException):
+    # The launcher API and failed logins keep their plain responses.
+    if request.url.path.startswith("/api/") or exc.status_code == 401:
+        return await http_exception_handler(request, exc)
+    r = page("error", message=MESSAGES.get(exc.detail, exc.detail))
+    r.status_code = exc.status_code
+    return r
 
 
 @app.on_event("startup")
