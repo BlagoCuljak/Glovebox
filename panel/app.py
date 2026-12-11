@@ -27,6 +27,7 @@ BAO = os.environ.get("BAO_ADDR", "http://openbao:8200")
 WG = os.environ.get("WARPGATE_URL", "https://warpgate:8888") + "/@warpgate/admin/api"
 WG_TOKEN = os.environ["WARPGATE_ADMIN_TOKEN"]
 PANEL_PASSWORD = os.environ["PANEL_PASSWORD"]
+WG_PUBLIC = "https://127.0.0.1:" + os.environ.get("WARPGATE_PUBLIC_PORT", "8888") + "/@warpgate/admin"
 STATE = Path(os.environ.get("STATE_DIR", "/state"))
 AGENT_USER = "agent"
 KV = "kv"
@@ -249,7 +250,7 @@ nav a{margin-right:1rem}
 input.bad,textarea.bad{border-color:#b3261e;outline:1px solid #b3261e}
 </style></head><body>
 <nav><a href="/">Services</a><a href="/add">Add service</a><a href="/sessions">Agent sessions</a>
-<a href="https://127.0.0.1:8888/@warpgate/admin" target="_blank" rel="noopener">Warpgate (approvals, recordings, audit) ↗</a></nav>
+<a href="{{wg_public}}" target="_blank" rel="noopener">Warpgate (approvals, recordings, audit) ↗</a></nav>
 {% block body %}{% endblock %}
 <script>""" + VALIDATE + """if(window.sw)sw();</script></body></html>"""
 
@@ -342,7 +343,7 @@ env = Environment(loader=DictLoader({"error": ERROR, "base": BASE, "index": INDE
 
 
 def page(tpl, **ctx):
-    return HTMLResponse(env.get_template(tpl).render(csrf=csrf_token(), **ctx),
+    return HTMLResponse(env.get_template(tpl).render(csrf=csrf_token(), wg_public=WG_PUBLIC, **ctx),
                         headers={"Content-Security-Policy": "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-ancestors 'none'",
                                  "X-Frame-Options": "DENY", "Cache-Control": "no-store"})
 

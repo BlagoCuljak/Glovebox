@@ -15,9 +15,9 @@ import sys
 from playwright.sync_api import sync_playwright
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-PANEL = os.environ.get("PANEL", "http://127.0.0.1:8090")
-PASSWORD = os.environ.get("PANEL_PASSWORD") or re.search(
-    r"^PANEL_PASSWORD=(.*)$", (ROOT / ".env").read_text(), re.M).group(1)
+ENV = dict(line.split("=", 1) for line in (ROOT / ".env").read_text().splitlines() if "=" in line)
+PANEL = os.environ.get("PANEL") or "http://127.0.0.1:" + ENV.get("GLOVEBOX_PANEL_PORT", "8090")
+PASSWORD = os.environ.get("PANEL_PASSWORD") or ENV["PANEL_PASSWORD"]
 KEY = (ROOT / "demo/id_demo").read_text()
 NAMES = ["ui-ssh", "ui-key", "ui-pg", "ui-api", "ui-gone", "ui-slow"]
 failed = []

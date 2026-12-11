@@ -223,6 +223,7 @@ egress/allowlist.txt  domains the sandbox may reach
 openbao/bao.hcl       OpenBao config
 tests/e2e.sh          end-to-end and hostile-agent test
 tests/panel_ui.py     browser test of the panel
+tests/devstack.sh     start a second, separate copy for development
 .github/              CI (shellcheck, gitleaks, osv-scanner, e2e) and Dependabot
 docs/img/             README images; how-it-works.html is the GIF's source
 ```

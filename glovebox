@@ -17,11 +17,20 @@
 set -euo pipefail
 
 GB_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
-PANEL="http://127.0.0.1:8090"
-STATE_ROOT="${XDG_STATE_HOME:-$HOME/.local/state}/glovebox"
-compose() { docker compose -f "$GB_DIR/compose.yaml" "$@"; }
 die() { echo "glovebox: $*" >&2; exit 1; }
-envval() { sed -n "s/^$1=//p" "$GB_DIR/.env"; }
+envval() { [ -f "$GB_DIR/.env" ] && sed -n "s/^$1=//p" "$GB_DIR/.env"; }
+# .env may move the ports and rename the project (COMPOSE_PROJECT_NAME), and compose.local.yaml
+# may override anything else, so a second copy can run beside the first. See tests/devstack.sh.
+PANEL_PORT="$(envval GLOVEBOX_PANEL_PORT || true)"; PANEL_PORT="${PANEL_PORT:-8090}"
+WG_PORT="$(envval GLOVEBOX_WARPGATE_PORT || true)"; WG_PORT="${WG_PORT:-8888}"
+PROJECT="$(envval COMPOSE_PROJECT_NAME || true)"; PROJECT="${PROJECT:-glovebox}"
+PANEL="http://127.0.0.1:$PANEL_PORT"
+STATE_ROOT="${XDG_STATE_HOME:-$HOME/.local/state}/$PROJECT"
+compose() {
+  local files=(-f "$GB_DIR/compose.yaml")
+  [ -f "$GB_DIR/compose.local.yaml" ] && files+=(-f "$GB_DIR/compose.local.yaml")
+  docker compose "${files[@]}" "$@"
+}
 panel_curl() { curl -fsS -u "admin:$(envval PANEL_PASSWORD)" "$@"; }
 
 ensure_up() {
@@ -41,7 +50,7 @@ cmd_list() {
   ensure_up
   panel_curl "$PANEL/api/services" | python3 -c 'import sys,json
 rows = json.load(sys.stdin)
-if not rows: print("no services yet; add some at http://127.0.0.1:8090")
+if not rows: print("no services yet; add some in the panel (see: glovebox panel)")
 for s in rows:
     tag = "  [approval]" if s["approval"] else ""
     print("{name:24} {kind:9} {where}{t}  {description}".format(t=tag, **s))'
@@ -49,9 +58,9 @@ for s in rows:
 
 cmd_panel() {
   cat <<MSG
-Panel (add/remove services):  http://127.0.0.1:8090                        admin / $(envval PANEL_PASSWORD)
+Panel (add/remove services):  $PANEL                        admin / $(envval PANEL_PASSWORD)
 Warpgate (approvals, recordings, audit):
-                              https://127.0.0.1:8888/@warpgate/admin     admin / $(envval WARPGATE_ADMIN_PASSWORD)
+                              https://127.0.0.1:$WG_PORT/@warpgate/admin     admin / $(envval WARPGATE_ADMIN_PASSWORD)
 MSG
 }
 
@@ -149,7 +158,7 @@ case "${1:-help}" in
     [ -f "$GB_DIR/demo/id_demo" ] || ssh-keygen -q -t ed25519 -N '' -C glovebox-demo -f "$GB_DIR/demo/id_demo"
     compose --profile demo up -d 2>&1 | { grep -vE '^ *(Container|Network|Volume) ' || true; }
     cat <<MSG
-Demo servers are running. Add them in the panel (http://127.0.0.1:8090 -> Add service):
+Demo servers are running. Add them in the panel ($PANEL -> Add service):
   demo-ssh      SSH         host demo-ssh      port 2222  user demo    password demo-ssh-S3cret
   demo-ssh-key  SSH (key)   host demo-ssh-key  port 2222  user deploy  private key: contents of $GB_DIR/demo/id_demo
   demo-pg       PostgreSQL  host demo-pg       port 5432  user app     database app  TLS Disabled  password demo-pg-S3cret

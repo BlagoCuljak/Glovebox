@@ -64,7 +64,7 @@ services:
         aliases: [warpgate]
       outside: {}
     ports:
-      - "127.0.0.1:8888:8888"   # admin UI for the human, localhost only
+      - "127.0.0.1:${GLOVEBOX_WARPGATE_PORT:-8888}:8888"   # admin UI for the human, localhost only
     restart: unless-stopped
 
   panel:
@@ -72,12 +72,13 @@ services:
     environment:
       WARPGATE_ADMIN_TOKEN: ${WARPGATE_ADMIN_TOKEN}
       PANEL_PASSWORD: ${PANEL_PASSWORD:?set in .env}
+      WARPGATE_PUBLIC_PORT: ${GLOVEBOX_WARPGATE_PORT:-8888}
     volumes:
       - bao-init:/state            # OpenBao unseal key + root token (see README)
     depends_on: [openbao, warpgate]
     networks: [backend, panelui]
     ports:
-      - "127.0.0.1:8090:8090"     # the web UI, localhost only
+      - "127.0.0.1:${GLOVEBOX_PANEL_PORT:-8090}:8090"     # the web UI, localhost only
     read_only: true
     tmpfs: [/tmp]
     cap_drop: [ALL]
@@ -99,7 +100,7 @@ services:
   agent:
     profiles: [agent]
     build: ./agent
-    image: glovebox-agent
+    image: ${COMPOSE_PROJECT_NAME:-glovebox}-agent
     networks: [agentnet]           # only Warpgate + egress proxy are reachable
     environment:
       HTTPS_PROXY: http://egress:3128

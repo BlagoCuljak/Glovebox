@@ -10,7 +10,8 @@ set -euo pipefail
 
 GB_DIR="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
 GB="$GB_DIR/glovebox"
-export PANEL="http://127.0.0.1:8090" GB_DIR
+PANEL_PORT="$(sed -n 's/^GLOVEBOX_PANEL_PORT=//p' "$GB_DIR/.env")"
+export PANEL="http://127.0.0.1:${PANEL_PORT:-8090}" GB_DIR
 PANEL_PASSWORD="$(sed -n 's/^PANEL_PASSWORD=//p' "$GB_DIR/.env")"
 export PANEL_PASSWORD
 
