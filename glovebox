@@ -330,12 +330,14 @@ import io, re, sys, tarfile
 path, fmt = sys.argv[1], sys.argv[2]
 def fail(msg):
     sys.exit(f"glovebox: not a usable Glovebox backup: {msg}")
-def check_names(tf, where):
+def check_names(tf, where, links=False):
     for m in tf.getmembers():
         parts = m.name.split("/")
         if m.name.startswith("/") or ".." in parts:
             fail(f"{where}: unsafe path {m.name!r}")
-        if not (m.isfile() or m.isdir()):
+        # A home folder has links (Codex keeps some under ~/.codex/tmp). They are restored
+        # inside a throwaway container, so a link cannot reach outside the volume.
+        if not (m.isfile() or m.isdir() or (links and (m.issym() or m.islnk()))):
             fail(f"{where}: {m.name!r} is not a plain file or folder")
 try:
     tf = tarfile.open(path, "r:gz")
@@ -373,7 +375,7 @@ for v in vols:
     data = tf.extractfile(members[f"{top}/volumes/{v}.tar"]).read()
     try:
         inner = tarfile.open(fileobj=io.BytesIO(data))
-        check_names(inner, v)
+        check_names(inner, v, links=(v == "agent-home"))
     except tarfile.TarError as e:
         fail(f"{v}.tar is damaged ({e})")
 for k, v in info.items():

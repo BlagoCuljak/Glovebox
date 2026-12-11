@@ -186,6 +186,8 @@ yes "the stack runs again after the backup" "curl -fs -o /dev/null -u admin:$PAN
 yes "recordings are in the archive" "tar -xzOf $bk glovebox-backup/volumes/warpgate-data.tar | tar -t >$work/list && grep -q recordings/ $work/list"
 "$GB" backup --no-recordings "$work/norec.tar.gz" >/dev/null 2>&1 || bad "backup --no-recordings runs"
 yes "--no-recordings leaves them out" "tar -xzOf $work/norec.tar.gz glovebox-backup/volumes/warpgate-data.tar | tar -t >$work/list && ! grep -q recordings $work/list"
+# A real home folder has symbolic links in it; Codex creates some.
+"$GB" run --no-services bash -c 'mkdir -p ~/.linktest && ln -sf /bin/true ~/.linktest/link' </dev/null >/dev/null 2>&1
 "$GB" backup --with-logins "$work/logins.tar.gz" >/dev/null 2>&1 || bad "backup --with-logins runs"
 yes "--with-logins adds agent-home" "tar -tzf $work/logins.tar.gz >$work/list && grep -q volumes/agent-home.tar $work/list"
 rm -f "$work/norec.tar.gz" "$work/logins.tar.gz"
