@@ -54,7 +54,22 @@ case "${1:-}" in
   --purge)
     uninstall
     say "Deleting containers, volumes, images and secrets"
+    # Proxies and networks of --allow sessions are not part of the Compose project; remove them
+    # and any sandbox still on such a network, so that `down` can remove the shared networks.
+    gbp="$(envval COMPOSE_PROJECT_NAME || true)"; gbp="${gbp:-glovebox}"
+    for n in $(docker network ls -q --filter "label=glovebox.project=$gbp" 2>/dev/null || true); do
+      for c in $(docker network inspect -f '{{range .Containers}}{{.Name}} {{end}}' "$n" 2>/dev/null || true); do
+        case "$(docker inspect -f '{{index .Config.Labels "com.docker.compose.service"}}' "$c" 2>/dev/null || true)" in
+          agent) docker rm -f "$c" >/dev/null 2>&1 || true ;;
+          *) docker network disconnect -f "$n" "$c" >/dev/null 2>&1 || true ;;
+        esac
+      done
+    done
+    docker ps -aq --filter "label=glovebox.project=$gbp" | xargs -r docker rm -f >/dev/null 2>&1 || true
     compose --profile demo --profile agent down -v --rmi local --remove-orphans || true
+    docker network ls -q --filter "label=glovebox.project=$gbp" | xargs -r docker network rm >/dev/null 2>&1 || true
+    # `down -v` skips volumes no service uses in this file set, such as agent-home-allow.
+    docker volume ls -q --filter "label=com.docker.compose.project=$gbp" | xargs -r docker volume rm >/dev/null 2>&1 || true
     project="$(envval COMPOSE_PROJECT_NAME || true)"
     rm -f "$GB_DIR/.env"; rm -rf "${XDG_STATE_HOME:-$HOME/.local/state}/${project:-glovebox}"
     say "Done."; exit 0 ;;

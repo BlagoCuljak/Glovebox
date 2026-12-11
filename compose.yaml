@@ -17,6 +17,7 @@ volumes:
   bao-init: {}
   warpgate-data: {}
   agent-home: {}
+  agent-home-allow: {}   # home of --allow sessions, kept apart from agent-home
 
 services:
   openbao:

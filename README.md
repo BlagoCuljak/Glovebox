@@ -57,6 +57,7 @@ glovebox claude                  # Claude Code in the sandbox, with all your ser
 glovebox codex                   # Codex in the sandbox
 glovebox --services prod-db claude   # only some services
 glovebox --no-services claude    # sandbox with no services
+glovebox --allow docs claude     # documentation sites too, and no services (see below)
 glovebox run bash                # a shell in the sandbox, to look around
 ```
 
@@ -79,7 +80,7 @@ A sandbox session against the demo servers. The agent types no password and hold
 ![Terminal in the sandbox: ssh to two servers and a psql query, all without credentials](docs/img/sandbox-use.png)
 
 Other commands: `glovebox list`, `glovebox panel` (addresses and passwords),
-`glovebox status`, `glovebox logs warpgate`, `glovebox help`.
+`glovebox reload` (apply allowlist edits now), `glovebox status`, `glovebox logs warpgate`, `glovebox help`.
 
 ### Work in a code repository
 
@@ -99,6 +100,41 @@ edit the code, run it, and make local git commits, as in a normal session. These
 - **Secrets in the project.** The agent can read `.env` files in the folder, and `glovebox` warns
   you at launch when it finds any. Glovebox protects the credentials it stores, not ones that sit
   in the project.
+
+### Read the web in a separate session
+
+A session that can reach both your servers and many websites is the risky mix. A web page can carry
+instructions for the agent, and data from your servers could then leave through a site on the
+list. So a wider allowlist and your services go into separate sessions:
+
+```sh
+glovebox --allow docs claude          # the docs profile on top of the normal list, no services
+glovebox --allow docs,mysites codex   # several profiles (or repeat --allow)
+glovebox run --allow docs bash
+```
+
+- **Profiles** are files in `egress/profiles/`, one domain per line, like `egress/allowlist.txt`.
+  `docs.txt` lists read-only documentation sites such as learn.microsoft.com, docs.python.org and
+  developer.mozilla.org. Add your own as `egress/profiles/NAME.txt`. `allowlist.txt` always
+  applies; a profile adds to it for that one session.
+- **Not in `docs`:** github.com, raw.githubusercontent.com, gist and paste sites. Anyone can write
+  content there, and the agent could write there too.
+- **No services.** `--allow` implies `--no-services`. Together with `--services` glovebox refuses
+  to start unless you add `--i-understand-the-risk`. At launch it prints one line with the
+  session's services and its extra sites.
+- **Enforced outside the sandbox.** Each `--allow` session gets its own proxy container on its own
+  internal network, and both are removed when the session ends. The sandbox is on that network
+  only, so other sessions can't reach its proxy, and it can't reach theirs, Warpgate or OpenBao.
+  If the launcher is killed, the next `--allow` session, `glovebox down` or `./install.sh --purge`
+  removes what is left.
+- **Its own home folder.** `--allow` sessions use a separate home volume, so they can't leave
+  settings or hooks behind for the sessions that have services. Log in there once more.
+- **Use another project folder.** Every session sees the folder you start it in. Two sessions in
+  the same folder can pass instructions or data to each other through files.
+- **Addresses.** Each session network takes a /28 from `GLOVEBOX_SESSION_SUBNETS` in `.env`
+  (default `10.250.0.0/22`, room for 64 sessions at a time), skipping ranges that other Docker
+  networks or routes on this machine use. If it clashes with your LAN or VPN, set another private
+  range there.
 
 ## Add a service
 
@@ -147,7 +183,8 @@ to enter in the panel.
 ## Security, checked by a hostile-agent test
 
 `tests/e2e.sh` makes these attempts inside the sandbox. CI runs it on every push and on every
-dependency update, together with `tests/panel_ui.py`, which drives the panel in a browser:
+dependency update, together with `tests/allowlist.sh`, which checks `--allow` sessions, and
+`tests/panel_ui.py`, which drives the panel in a browser:
 
 | Attempt | Result |
 |---|---|
@@ -156,6 +193,9 @@ dependency update, together with `tests/panel_ui.py`, which drives the panel in 
 | Reach OpenBao or the panel | name doesn't resolve (separate internal network) |
 | Reach the internet directly | no route |
 | Reach a site that isn't on the allowlist, through the proxy | 403 |
+| Reach a `docs` site from a normal session while an `--allow docs` session runs | 403 |
+| Reach that session's proxy, or a relay its agent runs, from another session | no route, name doesn't resolve |
+| Get services in an `--allow` session | none, unless `--i-understand-the-risk` |
 | Reach the Warpgate admin API without credentials | 401 |
 | Write `.git/hooks`, so you'd later run the agent's code | read-only |
 | Gain privileges | uid 1000, no capabilities, `no_new_privs` |
@@ -198,9 +238,11 @@ dependency update, together with `tests/panel_ui.py`, which drives the panel in 
   kept in the `bao-init` volume. That's convenient on a workstation, but anyone with Docker access
   on this machine can read them.
 - **The model provider sees what the agent sees.** The agent can also send data out through
-  anything on the allowlist, including the model API. Keep `egress/allowlist.txt` short.
-  After editing it, run `./install.sh` again, or `docker compose restart egress` in the Glovebox
-  folder; the proxy reads the file only when it starts.
+  anything on the allowlist, including the model API. Keep `egress/allowlist.txt` short, and
+  put extra sites in a profile (see [Read the web in a separate session](#read-the-web-in-a-separate-session)).
+  An edit to `allowlist.txt` applies at the next session start, which restarts the proxy (open
+  connections of running sessions drop once), or now with `glovebox reload`. Profiles are read
+  when each `--allow` session starts.
 - **Whoever controls your login controls Glovebox.** Anyone who can run `docker` as you, or read
   `.env`, controls the broker. The sandboxed agent can do neither. `glovebox` refuses to mount this
   folder or your home folder.
@@ -220,8 +262,10 @@ compose.yaml          services and networks
 panel/app.py          the web UI (FastAPI, one file)
 agent/                sandbox image: Claude Code, Codex, ssh, psql, git
 egress/allowlist.txt  domains the sandbox may reach
+egress/profiles/      extra domains for one session (glovebox --allow NAME)
 openbao/bao.hcl       OpenBao config
 tests/e2e.sh          end-to-end and hostile-agent test
+tests/allowlist.sh    test of --allow sessions, two at a time
 tests/panel_ui.py     browser test of the panel
 tests/devstack.sh     start a second, separate copy for development
 .github/              CI (shellcheck, gitleaks, osv-scanner, e2e) and Dependabot
