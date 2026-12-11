@@ -3,8 +3,8 @@
 # one session, that such a session gets no services unless forced, that another session cannot
 # borrow its proxy, and that nothing is left behind after exit, even when the launcher is killed.
 #
-# Needs an installed glovebox (./install.sh). Starts the demo servers, adds a service named
-# al-ssh and removes it again. Uses docs.python.org (in egress/profiles/docs.txt),
+# Needs an installed glovebox (./install.sh). Starts the demo servers, adds services named
+# al-ssh, al-my and al-k8s and removes them again. Uses docs.python.org (in egress/profiles/docs.txt),
 # registry.npmjs.org (in allowlist.txt) and example.com (in no list). Exits non-zero if any
 # check fails. CI runs it after tests/e2e.sh.
 #
@@ -25,7 +25,7 @@ ok()   { echo "  ok    $1"; }
 fail() { echo "  FAIL  $1"; rc=1; }
 check() { if eval "$2"; then ok "$1"; else fail "$1"; fi; }
 
-service() {  # service add | service delete   (al-ssh = the demo password SSH server)
+service() {  # service add | service delete   (al-ssh, al-my, al-k8s = demo SSH, MariaDB, k3s)
   python3 - "$1" <<'PY'
 import base64, os, re, sys, time, urllib.error, urllib.parse, urllib.request
 panel = os.environ["PANEL"]
@@ -48,24 +48,30 @@ for _ in range(60):
 else:
     sys.exit("panel not reachable")
 csrf = hidden(html, "csrf")
-call("/delete/al-ssh", {"csrf": csrf})
+services = [dict(name="al-ssh", kind="ssh", host="demo-ssh", port="2222", username="demo",
+                 ssh_auth="password", secret="demo-ssh-S3cret"),
+            dict(name="al-my", kind="mysql", host="demo-mysql", port="3306", username="app",
+                 database="app", tls="Disabled", secret="demo-mysql-S3cret"),
+            dict(name="al-k8s", kind="kubernetes", cluster_url="https://demo-k8s:6443", k8s_tls="noverify",
+                 secret="demo-k8s-S3cret")]
+for s in services:
+    call("/delete/" + s["name"], {"csrf": csrf})
 if sys.argv[1] == "delete":
     sys.exit(0)
-s = dict(name="al-ssh", kind="ssh", host="demo-ssh", port="2222", username="demo",
-         ssh_auth="password", secret="demo-ssh-S3cret")
-for _ in range(45):
-    status, body = call("/add", {"csrf": csrf, **s})
-    if status != 502:
-        break
-    time.sleep(2)
-if status != 200:
-    sys.exit(f"add al-ssh: {status} {body[-400:]}")
-if 'name="key_b64"' in body:
-    status, body = call("/trust/al-ssh", {"csrf": csrf, "key_type": hidden(body, "key_type"),
-                                          "key_b64": hidden(body, "key_b64")})
+for s in services:
+    for _ in range(45):
+        status, body = call("/add", {"csrf": csrf, **s})
+        if status != 502:
+            break
+        time.sleep(2)
     if status != 200:
-        sys.exit(f"trust al-ssh: {status} {body[-400:]}")
-print("added al-ssh")
+        sys.exit(f"add {s['name']}: {status} {body[-400:]}")
+    if 'name="key_b64"' in body:
+        status, body = call("/trust/" + s["name"], {"csrf": csrf, "key_type": hidden(body, "key_type"),
+                                                    "key_b64": hidden(body, "key_b64")})
+        if status != 200:
+            sys.exit(f"trust {s['name']}: {status} {body[-400:]}")
+    print("added", s["name"])
 PY
 }
 
@@ -215,10 +221,21 @@ check "warpgate is back to its own networks" \
   '! docker inspect -f "{{range \$k, \$v := .NetworkSettings.Networks}}{{\$k}} {{end}}" "$PROJECT-warpgate-1" | grep -q sess-'
 
 echo "== --allow with services, when forced"
+cat >"$work/c/risk.sh" <<'RISK'
+# MySQL and Kubernetes reach Warpgate's other listeners (33306, 8443) on the session network.
+for _ in $(seq 1 30); do mysql --defaults-group-suffix=_al-my -e 'select 1' >/dev/null 2>&1 && break; sleep 2; done
+for _ in $(seq 1 30); do kubectl --context al-k8s get ns default >/dev/null 2>&1 && break; sleep 2; done
+[ "$(ssh al-ssh whoami)" = demo ] && echo ssh-ok
+[ "$(mysql --defaults-group-suffix=_al-my -Ne 'select 1')" = 1 ] && echo mysql-ok
+kubectl --context al-k8s get ns default -o name | grep -qx namespace/default && echo kubectl-ok
+curl -fs -m 15 -o /dev/null https://docs.python.org/3/ && echo docs-ok
+RISK
 check "--i-understand-the-risk gives both" \
-  '"$GB" run --workdir "$work/c" --allow docs --services al-ssh --i-understand-the-risk \
-     bash -c "[ \"\$(ssh al-ssh whoami)\" = demo ] && curl -fs -m 15 -o /dev/null https://docs.python.org/3/" </dev/null 2>"$work/err"'
-check "  ... and the launch line says so" 'grep -q "services: al-ssh (.*); extra sites: .*docs.python.org" "$work/err"'
+  '"$GB" run --workdir "$work/c" --allow docs --services al-ssh,al-my,al-k8s --i-understand-the-risk \
+     bash risk.sh </dev/null >"$work/c/out" 2>"$work/err"; cat "$work/c/out"; grep -q ssh-ok "$work/c/out" && grep -q docs-ok "$work/c/out"'
+check "  ... MySQL works on the session network" 'grep -q mysql-ok "$work/c/out"'
+check "  ... kubectl works on the session network" 'grep -q kubectl-ok "$work/c/out"'
+check "  ... and the launch line says so" 'grep -q "services: al-ssh, al-my, al-k8s (.*); extra sites: .*docs.python.org" "$work/err"'
 check "  ... and Warpgate leaves the session network afterwards" \
   'no_leftovers && ! docker inspect -f "{{range \$k, \$v := .NetworkSettings.Networks}}{{\$k}} {{end}}" "$PROJECT-warpgate-1" | grep -q sess-'
 

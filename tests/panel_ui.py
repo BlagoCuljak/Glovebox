@@ -22,7 +22,7 @@ ENV = dict(line.split("=", 1) for line in (ROOT / ".env").read_text().splitlines
 PANEL = os.environ.get("PANEL") or "http://127.0.0.1:" + ENV.get("GLOVEBOX_PANEL_PORT", "8090")
 PASSWORD = os.environ.get("PANEL_PASSWORD") or ENV["PANEL_PASSWORD"]
 KEY = (ROOT / "demo/id_demo").read_text()
-NAMES = ["ui-ssh", "ui-key", "ui-pg", "ui-api", "ui-gone", "ui-slow", "ui-http", "ui-deny", "ui-gh"]
+NAMES = ["ui-ssh", "ui-key", "ui-pg", "ui-api", "ui-gone", "ui-slow", "ui-http", "ui-deny", "ui-gh", "ui-my", "ui-k8s"]
 WG_PORT = ENV.get("GLOVEBOX_WARPGATE_PORT", "8888")
 failed = []
 
@@ -84,7 +84,7 @@ with sync_playwright() as p:
         pg.select_option("[name=kind]", kind)
         pg.fill("[name=name]", name)
         for k, v in fields.items():
-            if k in ("ssh_auth", "tls"):
+            if k in ("ssh_auth", "tls", "k8s_tls"):
                 pg.select_option(f"[name={k}]", v)
             else:
                 pg.fill(f"[name={k}]", v)
@@ -133,6 +133,22 @@ with sync_playwright() as p:
     typed("gh_url", "https://github.com", None, "GitHub address: https://github.com is accepted")
     pg.select_option("[name=kind]", "ssh")
     check("SSH again: the GitHub fields are hidden", not pg.is_visible("[name=gh_url]"))
+    pg.select_option("[name=kind]", "mysql")
+    check("MySQL: port 3306 is suggested and the database field shows",
+          pg.get_attribute("[name=port]", "placeholder") == "3306" and pg.is_visible("[name=database]"))
+    typed("host", "mysql://db.example.com", "without mysql://", "MySQL host: scheme")
+    typed("host", "db.example.com", None, "MySQL host: accepted")
+    pg.select_option("[name=kind]", "kubernetes")
+    check("Kubernetes: hidden host and username no longer block",
+          not pg.is_visible("[name=host]") and valid("host") and valid("username"))
+    typed("cluster_url", "k8s.example.com:6443", "Start with https://", "cluster URL: no scheme")
+    typed("cluster_url", "http://k8s.example.com", "Start with https://", "cluster URL: http")
+    typed("cluster_url", "https://k8s.example.com:6443", None, "cluster URL: accepted")
+    typed("secret", "Bearer abc.def", 'without "Bearer "', "token: with Bearer in front")
+    typed("secret", "apiVersion: v1\nkind: Config\n", "kubeconfig", "token: a whole kubeconfig")
+    typed("secret", "abc def", "cannot contain spaces", "token: with a space")
+    typed("secret", KEY, "private key", "token: a private key")
+    typed("secret", "eyJhbGciOi.abc.def", None, "token: accepted")
 
     pg.goto(PANEL + "/add")
     pg.click("button.primary")
@@ -194,6 +210,18 @@ with sync_playwright() as p:
     pg.click("button.primary")
     pg.wait_for_load_state()
     check("GitHub: change secret saved", pg.url.rstrip("/") == PANEL and "ui-gh" in pg.inner_text("body"), pg.url)
+    add("ui-my", "mysql", "demo-mysql-S3cret", host="demo-mysql", port="3306", username="app",
+        database="app", tls="Disabled")
+    check("MySQL add: the Services page shows a one-line test result",
+          "ui-my is saved. Test: Warpgate logged in to the database at demo-mysql:3306" in pg.inner_text("body"),
+          pg.inner_text("body")[:300])
+    add("ui-k8s", "kubernetes", "demo-k8s-S3cret", cluster_url="https://demo-k8s:6443", k8s_tls="noverify")
+    check("Kubernetes add: the Services page shows a one-line test result",
+          "ui-k8s is saved. Test: https://demo-k8s:6443 accepted the stored service account token" in pg.inner_text("body"),
+          pg.inner_text("body")[:300])
+    rows = pg.inner_text("table")
+    check("MySQL and Kubernetes services are listed with their targets",
+          "app@demo-mysql:3306" in rows and "https://demo-k8s:6443" in rows, rows[-300:])
 
     pg.goto(PANEL + "/rotate/ui-ssh")
     check("change secret: asks for a password", "New password" in pg.inner_text("body"))
@@ -204,6 +232,13 @@ with sync_playwright() as p:
     pg.click("button.primary")
     pg.wait_for_load_state()
     check("change secret: saved", pg.url.rstrip("/") == PANEL and "ui-key" in pg.inner_text("body"), pg.url)
+    pg.goto(PANEL + "/rotate/ui-k8s")
+    check("change secret: asks for a service account token", "New service account token" in pg.inner_text("body"))
+    typed("secret", "Bearer abc", 'without "Bearer "', "change secret: Bearer in front of a token")
+    pg.fill("[name=secret]", "demo-k8s-S3cret")
+    pg.click("button.primary")
+    pg.wait_for_load_state()
+    check("change secret: Kubernetes token saved", pg.url.rstrip("/") == PANEL, pg.url)
 
     print("-- edit a service")
     # An HTTP service that Warpgate can reach on the backend network: OpenBao root answers
@@ -268,6 +303,39 @@ with sync_playwright() as p:
     check("server rejects an edit with a bad port", status == 400 and "1 to 65535" in text, f"{status}")
     r = ctx.request.post(f"{PANEL}/edit/ui-pg", form={"csrf": "wrong", "host": "demo-pg", "username": "app"}, headers={"Origin": PANEL})
     check("an edit without the CSRF token is refused", r.status == 403, str(r.status))
+
+    print("-- MySQL and Kubernetes: edit")
+    pg.goto(PANEL + "/edit/ui-my")
+    src = pg.content()
+    check("edit MySQL: fields are pre-filled",
+          (field("host"), field("port"), field("username"), field("database"), field("tls"))
+          == ("demo-mysql", "3306", "app", "app", "Disabled"),
+          str((field("host"), field("port"), field("username"), field("database"), field("tls"))))
+    check("edit MySQL: the password is not in the page source", "demo-mysql-S3cret" not in src)
+    pg.fill("[name=description]", "edited mysql")
+    pg.click("button.primary")
+    pg.wait_for_load_state()
+    t = next(x for x in wg_api("/targets") if x["name"] == "ui-my")
+    check("edit MySQL: saved, password still a reference", t["description"] == "edited mysql"
+          and t["options"]["auth"]["password"].startswith("secret://bao/") and t["options"]["port"] == 3306, str(t)[:300])
+    pg.goto(PANEL + "/edit/ui-k8s")
+    src = pg.content()
+    check("edit Kubernetes: fields are pre-filled", (field("cluster_url"), field("k8s_tls")) == ("https://demo-k8s:6443", "noverify"),
+          str((field("cluster_url"), field("k8s_tls"))))
+    check("edit Kubernetes: no host, user or token field, the token is not in the page source",
+          pg.locator("[name=host]").count() == 0 and pg.locator("[name=secret]").count() == 0 and "demo-k8s-S3cret" not in src)
+    check("edit Kubernetes: says impersonation is always dropped", "impersonation headers" in pg.inner_text("body"))
+    typed("cluster_url", "http://demo-k8s:6443", "Start with https://", "edit Kubernetes: http URL is flagged")
+    pg.fill("[name=cluster_url]", "https://demo-k8s:6443")
+    pg.fill("[name=description]", "edited k8s")
+    pg.click("button.primary")
+    pg.wait_for_load_state()
+    t = next(x for x in wg_api("/targets") if x["name"] == "ui-k8s")
+    check("edit Kubernetes: saved, token still a reference, impersonation still off", t["description"] == "edited k8s"
+          and t["options"]["auth"]["token"].startswith("secret://bao/") and t["options"]["impersonation"] == "Off"
+          and t["options"]["tls"]["verify"] is False, str(t)[:300])
+    status, text = server_edit("ui-k8s", cluster_url="k8s.example.com")
+    check("server rejects an edit with a cluster URL without https://", status == 400 and "must start with https://" in text, f"{status}")
 
     print("-- HTTP: change the header, OpenBao and Warpgate stay consistent")
     pg.goto(PANEL + "/edit/ui-api")
@@ -356,6 +424,10 @@ with sync_playwright() as p:
     check("HTTP: the upstream status is reported", "It works." in body and "status 404" in body, body[:300])
     body = tested("ui-deny")
     check("HTTP 401: reached, but the token was refused", "It does not work." in body and "refused the token (status 401)" in body, body[:300])
+    body = tested("ui-my")
+    check("MySQL: Warpgate logs in and select 1 returns 1", "It works." in body and "demo-mysql:3306" in body and "returned 1" in body, body[:300])
+    body = tested("ui-k8s")
+    check("Kubernetes: the cluster accepts the token through Warpgate", "It works." in body and "answered /api" in body, body[:300])
     pg.goto(PANEL + "/edit/ui-pg")
     check("the Edit page has a Test button", pg.locator("form[action='/test/ui-pg'] button").count() == 1)
 
@@ -394,6 +466,18 @@ with sync_playwright() as p:
     pg.click("button.primary")
     pg.wait_for_load_state()
     check("PostgreSQL works again after the host is corrected", "It works." in tested("ui-pg"))
+    pg.goto(PANEL + "/rotate/ui-my")
+    pg.fill("[name=secret]", "wrong-password")
+    pg.click("button.primary")
+    pg.wait_for_load_state()
+    body = tested("ui-my")
+    check("MySQL, wrong password: plain message", "It does not work." in body and "could not log in to the database at demo-mysql:3306" in body, body[:300])
+    check("MySQL failure shows no secret or ticket", "wrong-password" not in body and "ticket-" not in body)
+    pg.goto(PANEL + "/rotate/ui-my")
+    pg.fill("[name=secret]", "demo-mysql-S3cret")
+    pg.click("button.primary")
+    pg.wait_for_load_state()
+    check("MySQL works again with the right password", "It works." in tested("ui-my"))
     left = [x["description"] for x in wg_api("/tickets") if x["description"] == "panel test"]
     check("tests leave no ticket behind", not left, str(left))
 
@@ -413,13 +497,18 @@ with sync_playwright() as p:
         ("URL without scheme", {"name": "ui-x", "kind": "http", "url": "example.com"}, "https://"),
         ("GitHub address with a path", {"name": "ui-x", "kind": "github", "gh_url": "https://github.com/a/b"},
          "https:// and a host name"),
+        ("MySQL host with a scheme", {"name": "ui-x", "kind": "mysql", "host": "mysql://h"}, "name or IP address"),
+        ("cluster URL without https", {"name": "ui-x", "kind": "kubernetes", "cluster_url": "k8s.example.com"},
+         "must start with https://"),
+        ("token with Bearer", {"name": "ui-x", "kind": "kubernetes", "cluster_url": "https://k8s.example.com",
+                               "secret": "Bearer abc"}, "service account token"),
     ]:
         status, ctype, text = post(**form)
         check(f"server rejects: {what}", status == 400 and "text/html" in ctype and expect in text, f"{status} {text[-300:]}")
     check("rejected requests saved nothing", "ui-x" not in services())
 
     print("-- delete")
-    for n in ["ui-ssh", "ui-key", "ui-pg", "ui-api", "ui-http", "ui-deny", "ui-gh"]:
+    for n in ["ui-ssh", "ui-key", "ui-pg", "ui-api", "ui-http", "ui-deny", "ui-gh", "ui-my", "ui-k8s"]:
         pg.goto(PANEL + "/")
         pg.locator(f"form[action='/delete/{n}'] button").click()
         pg.wait_for_load_state()

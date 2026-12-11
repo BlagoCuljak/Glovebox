@@ -38,6 +38,8 @@ services:
       - --http-port=8888
       - --ssh-port=2222
       - --postgres-port=55432
+      - --mysql-port=33306
+      - --kubernetes-port=8443
       - --record-sessions
       - --if-config-exists=skip
     environment:
@@ -46,6 +48,39 @@ services:
     volumes:
       - warpgate-data:/data
     network_mode: none
+    restart: "no"
+
+  # warpgate-init skips an existing config, so an installation made before the MySQL and
+  # Kubernetes listeners existed would keep them off. This turns them on in the config file
+  # (data/warpgate.yaml): it changes only the `enable:` line of those two sections, or adds a
+  # section that is missing. Everything else in the file stays as it is.
+  warpgate-listeners:
+    image: busybox:1.37
+    command:
+      - sh
+      - -ec
+      - |
+        f=/data/warpgate.yaml
+        for s in mysql:33306 kubernetes:8443; do
+          name=$${s%%:*} port=$${s#*:}
+          if grep -q "^$$name:" "$$f"; then
+            sed "/^$$name:/,/^[^ ]/ s/^  enable: false$$/  enable: true/" "$$f" > /tmp/wg.yaml
+            cmp -s /tmp/wg.yaml "$$f" || { cat /tmp/wg.yaml > "$$f"; echo "enabled the $$name listener"; }
+          else
+            printf "%s:\n  enable: true\n  listen: '[::]:%s'\n  certificate: /data/tls.certificate.pem\n  key: /data/tls.key.pem\n" \
+              "$$name" "$$port" >> "$$f"
+            echo "added the $$name listener"
+          fi
+        done
+    user: "1000:1000"              # the owner of the Warpgate data volume
+    volumes:
+      - warpgate-data:/data
+    depends_on:
+      warpgate-init:
+        condition: service_completed_successfully
+    network_mode: none
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
     restart: "no"
 
   warpgate:
@@ -59,6 +94,9 @@ services:
     depends_on:
       warpgate-init:
         condition: service_completed_successfully
+      warpgate-listeners:
+        condition: service_completed_successfully
+        restart: true              # restart Warpgate when the listener config changes
     networks:
       backend: {}
       agentnet:
@@ -161,3 +199,72 @@ services:
     networks:
       outside:
         aliases: [demo-github, api.demo-github]
+
+  demo-mysql:
+    profiles: [demo]
+    image: mariadb:11.8
+    environment:
+      MARIADB_USER: app
+      MARIADB_PASSWORD: ${DEMO_MYSQL_PASSWORD:-demo-mysql-S3cret}
+      MARIADB_DATABASE: app
+      MARIADB_RANDOM_ROOT_PASSWORD: "1"
+    networks: [outside]
+
+  # A Kubernetes API server only (k3s without its agent), so it runs no pods and needs no
+  # privileged mode. Answers on https://demo-k8s:6443 with a self-signed certificate.
+  demo-k8s:
+    profiles: [demo]
+    image: rancher/k3s:v1.37.3-k3s1
+    command:
+      - server
+      - --disable-agent
+      - --disable=traefik,servicelb,metrics-server,local-storage,coredns
+      - --kube-apiserver-arg=token-auth-file=/demo/k8s-tokens.csv
+    configs:
+      - source: demo-k8s-tokens
+        target: /demo/k8s-tokens.csv
+      - source: demo-k8s-rbac
+        target: /var/lib/rancher/k3s/server/manifests/demo-rbac.yaml
+    networks: [outside]
+
+configs:
+  demo-k8s-tokens:                 # token,user,uid: the demo user, with read-only access below
+    content: "${DEMO_K8S_TOKEN:-demo-k8s-S3cret},demo,demo\n"
+  demo-k8s-rbac:
+    content: |
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: ClusterRoleBinding
+      metadata:
+        name: demo-view
+      roleRef:
+        apiGroup: rbac.authorization.k8s.io
+        kind: ClusterRole
+        name: view
+      subjects:
+        - apiGroup: rbac.authorization.k8s.io
+          kind: User
+          name: demo
+      ---
+      # The demo user may also impersonate, so tests/e2e.sh can check that Warpgate drops the
+      # agent's Impersonate-* headers. A real service account should not have this.
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: ClusterRole
+      metadata:
+        name: demo-impersonate
+      rules:
+        - apiGroups: [""]
+          resources: [users, groups]
+          verbs: [impersonate]
+      ---
+      apiVersion: rbac.authorization.k8s.io/v1
+      kind: ClusterRoleBinding
+      metadata:
+        name: demo-impersonate
+      roleRef:
+        apiGroup: rbac.authorization.k8s.io
+        kind: ClusterRole
+        name: demo-impersonate
+      subjects:
+        - apiGroup: rbac.authorization.k8s.io
+          kind: User
+          name: demo
