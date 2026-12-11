@@ -226,3 +226,7 @@ tests/panel_ui.py     browser test of the panel
 .github/              CI (shellcheck, gitleaks, osv-scanner, e2e) and Dependabot
 docs/img/             README images; how-it-works.html is the GIF's source
 ```
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE).
