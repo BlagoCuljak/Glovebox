@@ -5,6 +5,7 @@ secret://bao/kv/targets/<name>#<field>, so Warpgate fetches them per session and
 the agent only ever holds short-lived Warpgate tickets.
 """
 import base64
+import contextlib
 import datetime as dt
 import hashlib
 import hmac
@@ -12,10 +13,15 @@ import json
 import os
 import re
 import secrets
+import socket
+import ssl
+import struct
 import time
 from pathlib import Path
+from urllib.parse import urlparse
 
 import httpx
+import paramiko
 from fastapi import Depends, FastAPI, Form, HTTPException, Request
 from fastapi.exception_handlers import http_exception_handler
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
@@ -257,10 +263,13 @@ input.bad,textarea.bad{border-color:#b3261e;outline:1px solid #b3261e}
 INDEX = """{% extends "base" %}{% block body %}
 <h1>Services</h1>
 <p class="muted">Credentials live in OpenBao. Agents connect through Warpgate with short-lived tickets and never see them.</p>
+{% if notice %}<div class="card {{ 'ok' if notice.ok else 'warn' }}"><p>{{notice.text}}</p>
+<form class="inline" method="post" action="/test/{{notice.name}}"><input type="hidden" name="csrf" value="{{csrf}}"><button>Test again</button></form></div>{% endif %}
 <table><tr><th>Name</th><th>Type</th><th>Target</th><th>Approval</th><th></th></tr>
 {% for t in targets %}<tr><td><b>{{t.name}}</b><div class="muted">{{t.description}}</div></td><td>{{t.kind}}</td><td><code>{{t.where}}</code></td>
 <td>{{ "every connection" if t.approval else "no" }}</td>
-<td><a href="/rotate/{{t.name}}">Change secret</a>{% if t.kind == "Ssh" %} · <a href="/hostkey/{{t.name}}">Host key</a>{% endif %}
+<td><a href="/edit/{{t.name}}">Edit</a> · <a href="/rotate/{{t.name}}">Change secret</a>{% if t.kind == "Ssh" %} · <a href="/hostkey/{{t.name}}">Host key</a>{% endif %}
+<form class="inline" method="post" action="/test/{{t.name}}"><input type="hidden" name="csrf" value="{{csrf}}"><button>Test</button></form>
 <form class="inline" method="post" action="/delete/{{t.name}}" onsubmit="return confirm('Delete {{t.name}} and its secret?')">
 <input type="hidden" name="csrf" value="{{csrf}}"><button class="danger">Delete</button></form></td></tr>
 {% else %}<tr><td colspan="5" class="muted">No services yet. <a href="/add">Add one</a>.</td></tr>{% endfor %}</table>
@@ -310,7 +319,7 @@ reinstalled, but it is also what an attack looks like. Only trust the new key if
 <form class="inline" method="post" action="/trust/{{name}}"><input type="hidden" name="csrf" value="{{csrf}}">
 <input type="hidden" name="key_type" value="{{key_type}}"><input type="hidden" name="key_b64" value="{{key_b64}}">
 <button class="primary">Trust this key</button></form>
-{% if not pinned %}<form class="inline" method="post" action="/delete/{{name}}"><input type="hidden" name="csrf" value="{{csrf}}"><button class="danger">Cancel and delete</button></form>{% else %}<a href="/">Cancel</a>{% endif %}</div>
+{% if not pinned and editing %}<a href="/edit/{{name}}">Back to the edit form</a>{% elif not pinned %}<form class="inline" method="post" action="/delete/{{name}}"><input type="hidden" name="csrf" value="{{csrf}}"><button class="danger">Cancel and delete</button></form>{% else %}<a href="/">Cancel</a>{% endif %}</div>
 {% endif %}
 {% endblock %}"""
 
@@ -337,8 +346,45 @@ ERROR = """{% extends "base" %}{% block body %}
 <p class="muted">Your entries are still there. Paste the secret again if the field is empty.</p></div>
 {% endblock %}"""
 
+EDIT = """{% extends "base" %}{% block body %}
+<h1>Edit {{name}}</h1>
+<p class="muted">{{label}}. The name and the type cannot be changed. The secret is not shown here:
+<a href="/rotate/{{name}}">change the secret</a>.</p>
+<form method="post" action="/edit/{{name}}" class="card"><input type="hidden" name="csrf" value="{{csrf}}">
+<label>Description (shown to you and the agent)</label><input name="description" value="{{v.description}}">
+{% if kind in ("Ssh", "Postgres") %}
+<label>Host (name or IP address)</label><input name="host" required value="{{v.host}}" autocapitalize="none" spellcheck="false">
+<label>Port</label><input name="port" inputmode="numeric" maxlength="5" value="{{v.port}}">
+<label>Username on the target</label><input name="username" required value="{{v.username}}" autocapitalize="none" spellcheck="false">
+{% endif %}
+{% if kind == "Ssh" %}<p class="muted">If you change the host or the port, you will be asked to trust the new server's host key.</p>{% endif %}
+{% if kind == "Postgres" %}
+<label>Database</label><input name="database" value="{{v.database}}">
+<label>TLS to the database</label><select name="tls">
+{% for val, text in [("Required", "Required, verify certificate"), ("Preferred", "Preferred, no verification"), ("Disabled", "Disabled (lab only)")] %}
+<option value="{{val}}"{{ " selected" if v.tls == val else "" }}>{{text}}</option>{% endfor %}</select>
+{% endif %}
+{% if kind == "Http" %}
+<label>Base URL</label><input name="url" required value="{{v.url}}" autocapitalize="none" spellcheck="false">
+<label>Header name</label><input name="header" required value="{{v.header}}">
+<label>Header value prefix</label><input name="header_prefix" value="{{v.prefix}}">
+{% endif %}
+<label><input type="checkbox" name="approval" style="width:auto"{{ " checked" if v.approval else "" }}> Require my approval in Warpgate for every connection</label>
+<p><button class="primary">Save</button> <a href="/">Cancel</a></p></form>
+<form method="post" action="/test/{{name}}"><input type="hidden" name="csrf" value="{{csrf}}">
+<button>Test connection</button> <span class="muted">Tests the saved settings, not the unsaved form.</span></form>
+{% endblock %}"""
+
+RESULT = """{% extends "base" %}{% block body %}
+<h1>Test connection: {{name}}</h1>
+<div class="card {{ 'ok' if ok else 'warn' }}"><p><b>{{ "It works." if ok else "It does not work." }}</b></p>
+{% for line in lines %}<p>{{line}}</p>{% endfor %}</div>
+<p><a href="/">Back to services</a> · <a href="/edit/{{name}}">Edit</a></p>
+<form method="post" action="/test/{{name}}"><input type="hidden" name="csrf" value="{{csrf}}"><button>Test again</button></form>
+{% endblock %}"""
+
 env = Environment(loader=DictLoader({"error": ERROR, "base": BASE, "index": INDEX, "add": ADD, "trust": TRUST,
-                                     "rotate": ROTATE, "sessions": SESSIONS}),
+                                     "rotate": ROTATE, "sessions": SESSIONS, "edit": EDIT, "result": RESULT}),
                   autoescape=select_autoescape(default=True))
 
 
@@ -374,8 +420,8 @@ def _startup():
 
 
 @app.get("/")
-def index():
-    return page("index", targets=targets())
+def index(added: str = ""):
+    return page("index", targets=targets(), notice=NOTICES.pop(added, None))
 
 
 @app.get("/add")
@@ -396,21 +442,10 @@ def add(request: Request, csrf: str = Form(...), name: str = Form(...), kind: st
     if any(t["name"] == name for t in targets()):
         raise HTTPException(400, "a service with that name exists")
     host, username, url, header = host.strip(), username.strip(), url.strip(), header.strip()
-    if kind in ("ssh", "postgres"):
-        if not re.fullmatch(r"[A-Za-z0-9.:_-]+", host):
-            raise HTTPException(400, "Enter the host as a name or IP address, without a scheme, port or path.")
-        if port and not (port.isdigit() and 1 <= int(port) <= 65535):
-            raise HTTPException(400, "The port must be a number from 1 to 65535.")
-        if not username or re.search(r"\s", username):
-            raise HTTPException(400, "Enter the username on the target, without spaces.")
+    check_fields(kind, host, port, username, url, header)
     if kind == "ssh" and ssh_auth == "key" and "PRIVATE KEY-----" not in secret:
         raise HTTPException(400, "That secret is not a private key. Paste the whole key file, "
                                  "from -----BEGIN to -----END.")
-    if kind == "http":
-        if not re.match(r"https?://[^/\s]+", url):
-            raise HTTPException(400, "The base URL must start with https:// or http://.")
-        if not re.fullmatch(r"[A-Za-z0-9-]+", header):
-            raise HTTPException(400, "The header name may contain only letters, digits and dashes.")
     secret = secret.strip() + ("\n" if "PRIVATE KEY" in secret else "")
     common = {"name": name, "description": description, "ticket_requests_disabled": True,
               "ticket_require_approval": False, "require_approval": bool(approval)}
@@ -451,7 +486,7 @@ def add(request: Request, csrf: str = Form(...), name: str = Form(...), kind: st
             "headers": {header: header_prefix + secret}}})
     else:
         raise HTTPException(400, "unknown type")
-    return RedirectResponse("/", 303)
+    return RedirectResponse(after_add(name), 303)
 
 
 @app.post("/trust/{name}")
@@ -504,7 +539,7 @@ def remove_target(t, forget_host=True):
     kv_delete(t["name"])
 
 
-def trust_page(t):
+def trust_page(t, **extra):
     o = t["options"]
     try:
         k = wgreq("POST", "/ssh/check-host-key", json={"target_id": t["id"]})
@@ -514,7 +549,7 @@ def trust_page(t):
     pinned = [fingerprint(kh["key_base64"]) for kh in known_hosts(o["host"], o["port"]) if kh["key_type"] == kt]
     return page("trust", name=t["name"], host=o["host"], port=o["port"], key_type=kt, key_b64=kb,
                 fp=fingerprint(kb), pinned=pinned[0] if pinned else None,
-                short=kt.replace("ssh-", "").split("-")[0])
+                short=kt.replace("ssh-", "").split("-")[0], **extra)
 
 
 @app.post("/delete/{name}")
@@ -567,6 +602,353 @@ def revoke_all(request: Request, csrf: str = Form(...)):
     for tk in tickets():
         wgreq("DELETE", f"/tickets/{tk['id']}", ok=(204, 404))
     return RedirectResponse("/sessions", 303)
+
+
+# ---------------------------------------------------------------- shared rules
+def check_fields(kind, host, port, username, url, header):
+    """The server-side rules for the fields of a service, shared by Add and Edit."""
+    if kind in ("ssh", "postgres"):
+        if not re.fullmatch(r"[A-Za-z0-9.:_-]+", host):
+            raise HTTPException(400, "Enter the host as a name or IP address, without a scheme, port or path.")
+        if port and not (port.isdigit() and 1 <= int(port) <= 65535):
+            raise HTTPException(400, "The port must be a number from 1 to 65535.")
+        if not username or re.search(r"\s", username):
+            raise HTTPException(400, "Enter the username on the target, without spaces.")
+    if kind == "http":
+        if not re.match(r"https?://[^/\s]+", url):
+            raise HTTPException(400, "The base URL must start with https:// or http://.")
+        if not re.fullmatch(r"[A-Za-z0-9-]+", header):
+            raise HTTPException(400, "The header name may contain only letters, digits and dashes.")
+
+
+# ---------------------------------------------------------------- edit a service
+# One block per service type, keyed by the kind Warpgate reports. A new type adds an entry to
+# FORM_KIND (its name in check_fields), EDITORS (how its saved options change), EDIT_VALUES
+# (what the form shows) and TESTS (how it is tested, below).
+FORM_KIND = {"Ssh": "ssh", "Postgres": "postgres", "Http": "http"}
+KIND_LABEL = {"Ssh": "SSH server", "Postgres": "PostgreSQL", "Http": "HTTP API"}
+DEFAULT_PORT = {"Ssh": 22, "Postgres": 5432}
+
+
+def bao_data(name):
+    return baoreq("GET", f"/{KV}/data/{PREFIX}/{name}")["data"]["data"]
+
+
+def values_ssh(t):
+    o = t["options"]
+    return {"host": o["host"], "port": o["port"], "username": o["username"]}
+
+
+def values_postgres(t):
+    o = t["options"]
+    return {**values_ssh(t), "database": o.get("default_database_name") or "",
+            "tls": o.get("tls", {}).get("mode", "Required")}
+
+
+def values_http(t):
+    cur = bao_data(t["name"])   # the header name and prefix, never the token
+    return {"url": t["options"]["url"], "header": cur.get("header", "Authorization"),
+            "prefix": cur.get("prefix", "")}
+
+
+EDIT_VALUES = {"Ssh": values_ssh, "Postgres": values_postgres, "Http": values_http}
+
+
+def edit_ssh(t, req, f):
+    o = req["options"]
+    old = (o["host"], o["port"])
+    o.update(host=f["host"], port=f["port"], username=f["username"])
+    wgreq("PUT", f"/targets/{t['id']}", json=req)
+    if old == (f["host"], f["port"]):
+        return None
+    # The pinned key belonged to the old address. Keep it only while another service uses it.
+    if not any(x["id"] != t["id"] and x["options"]["kind"] == "Ssh"
+               and (x["options"]["host"], x["options"]["port"]) == old for x in wgreq("GET", "/targets") or []):
+        for kh in known_hosts(*old):
+            wgreq("DELETE", f"/ssh/known-hosts/{kh['id']}", ok=(200, 204, 404))
+    t = target_by_name(t["name"])
+    try:
+        return trust_page(t, editing=True)
+    except HTTPException as e:
+        raise HTTPException(e.status_code, "The changes are saved. " + e.detail +
+                            " The new server's host key is not trusted yet; use Host key on the Services page once it answers.")
+
+
+def edit_postgres(t, req, f):
+    o = req["options"]
+    o.update(host=f["host"], port=f["port"], username=f["username"],
+             tls={**o.get("tls", {}), "mode": f["tls"], "verify": f["tls"] == "Required"})
+    if f["database"]:
+        o["default_database_name"] = f["database"]
+    else:
+        o.pop("default_database_name", None)
+    wgreq("PUT", f"/targets/{t['id']}", json=req)
+
+
+def edit_http(t, req, f):
+    # The header value (prefix + token) is also stored in Warpgate. Rebuild it from the token
+    # kept in OpenBao, and put the old header back in OpenBao if Warpgate refuses the change.
+    cur = bao_data(t["name"])
+    o = req["options"]
+    headers = {k: v for k, v in o["headers"].items() if k != cur.get("header")}
+    headers[f["header"]] = f["prefix"] + cur["secret"]
+    o.update(url=f["url"], headers=headers,
+             tls={**o.get("tls", {}), "mode": "Required" if f["url"].startswith("https") else "Disabled",
+                  "verify": f["url"].startswith("https")})
+    kv_put(t["name"], {**cur, "header": f["header"], "prefix": f["prefix"]})
+    try:
+        wgreq("PUT", f"/targets/{t['id']}", json=req)
+    except Exception:
+        kv_put(t["name"], cur)
+        raise
+
+
+EDITORS = {"Ssh": edit_ssh, "Postgres": edit_postgres, "Http": edit_http}
+
+
+@app.get("/edit/{name}")
+def edit_form(name: str):
+    t = target_by_name(name)
+    kind = t["options"]["kind"]
+    if kind not in EDITORS:
+        raise HTTPException(400, "this type of service cannot be edited here")
+    v = {"description": t.get("description", ""), "approval": t["require_approval"], **EDIT_VALUES[kind](t)}
+    return page("edit", name=name, kind=kind, label=KIND_LABEL[kind], v=v)
+
+
+@app.post("/edit/{name}")
+def edit(request: Request, name: str, csrf: str = Form(...), description: str = Form(""),
+         host: str = Form(""), port: str = Form(""), username: str = Form(""), database: str = Form(""),
+         tls: str = Form("Required"), url: str = Form(""), header: str = Form("Authorization"),
+         header_prefix: str = Form(""), approval: str = Form(None)):
+    check_csrf(request, csrf)
+    t = target_by_name(name)
+    kind = t["options"]["kind"]
+    if kind not in EDITORS:
+        raise HTTPException(400, "this type of service cannot be edited here")
+    host, username, url, header = host.strip(), username.strip(), url.strip(), header.strip()
+    check_fields(FORM_KIND[kind], host, port, username, url, header)
+    if tls not in ("Required", "Preferred", "Disabled"):
+        raise HTTPException(400, "Choose a TLS mode from the list.")
+    req = to_request(t)
+    req["description"], req["require_approval"] = description, bool(approval)
+    f = {"host": host, "port": int(port or DEFAULT_PORT.get(kind, 0)), "username": username,
+         "database": database.strip(), "tls": tls, "url": url, "header": header, "prefix": header_prefix}
+    return EDITORS[kind](t, req, f) or RedirectResponse("/", 303)
+
+
+# ---------------------------------------------------------------- test a service
+# The test goes the way the agent goes: a ticket that lives for a few minutes, a connection to
+# Warpgate on the backend network, and Warpgate's own login to the target. The panel never gets
+# a route to the target. Each test returns (ok, lines of plain text).
+WG_HOST = urlparse(os.environ.get("WARPGATE_URL", "https://warpgate:8888")).hostname
+WG_SSH_PORT, WG_PG_PORT = 2222, 55432
+TEST_SECONDS, ADD_TEST_SECONDS = 25, 8
+NOTICES = {}   # a one-line result for the Services page right after Add
+
+
+class ProbeError(Exception):
+    pass
+
+
+@contextlib.contextmanager
+def probe_ticket(t, single_use):
+    expiry = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    body = {"username": AGENT_USER, "target_name": t["name"], "expiry": expiry, "description": "panel test"}
+    if single_use:
+        body["number_of_uses"] = 1
+    r = wgreq("POST", "/tickets", json=body)
+    try:
+        yield r["secret"]
+    finally:
+        wgreq("DELETE", f"/tickets/{r['ticket']['id']}", ok=(200, 204, 404))
+
+
+def pg_recv(sock, n):
+    buf = b""
+    while len(buf) < n:
+        d = sock.recv(n - len(buf))
+        if not d:
+            raise ProbeError("Warpgate closed the connection.")
+        buf += d
+    return buf
+
+
+def pg_message(sock):
+    head = pg_recv(sock, 5)
+    return head[:1], pg_recv(sock, struct.unpack("!i", head[1:])[0] - 4)
+
+
+def pg_error_text(body):
+    fields = {p[:1]: p[1:].decode(errors="replace") for p in body.split(b"\0") if p}
+    return fields.get(b"M", "unknown error")
+
+
+def pg_select_one(ticket, database, timeout):
+    """Log in through Warpgate's PostgreSQL listener with a ticket and run `select 1`."""
+    try:
+        raw = socket.create_connection((WG_HOST, WG_PG_PORT), timeout=timeout)
+        raw.settimeout(timeout)
+        raw.sendall(struct.pack("!ii", 8, 80877103))             # SSLRequest
+        if raw.recv(1) == b"S":
+            ctx = ssl.create_default_context()
+            ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE   # Warpgate's own certificate, backend network
+            sock = ctx.wrap_socket(raw, server_hostname=WG_HOST)
+        else:
+            sock = raw
+        with sock:
+            body = struct.pack("!i", 196608) + f"user\0ticket-{ticket}\0database\0{database}\0\0".encode()
+            sock.sendall(struct.pack("!i", len(body) + 4) + body)
+            while True:
+                kind, data = pg_message(sock)
+                if kind == b"R" and data[:4] == b"\0\0\0\3":      # Warpgate asks for a password; the ticket is the login
+                    sock.sendall(b"p" + struct.pack("!i", 11) + b"ticket\0")
+                elif kind == b"R" and data[:4] != b"\0\0\0\0":
+                    raise ProbeError("Warpgate asked for a login method this test does not support.")
+                elif kind == b"E":
+                    raise ProbeError(pg_error_text(data))
+                elif kind == b"Z":
+                    break
+            sock.sendall(b"Q" + struct.pack("!i", 13) + b"select 1\0")
+            value = None
+            while True:
+                kind, data = pg_message(sock)
+                if kind == b"D":
+                    value = data[6:]
+                elif kind == b"E":
+                    raise ProbeError(pg_error_text(data))
+                elif kind == b"Z":
+                    break
+            sock.sendall(b"X" + struct.pack("!i", 4))
+            return value == b"1"
+    except socket.timeout:
+        raise ProbeError("timeout")
+    except (ConnectionError, ssl.SSLError, OSError) as e:
+        raise ProbeError(str(e) or type(e).__name__)
+
+
+def test_postgres(t, seconds):
+    o = t["options"]
+    where = f"{o['host']}:{o['port']}"
+    with probe_ticket(t, True) as ticket:
+        try:
+            ok = pg_select_one(ticket, o.get("default_database_name") or "postgres", seconds)
+        except ProbeError as e:
+            if str(e) == "timeout":
+                return False, [f"No answer within {seconds} seconds. Warpgate did not manage to log in to {where}. "
+                               "Check the address and port, and that Glovebox can reach that network (is a VPN needed?)."
+                               + (" This service needs your approval in Warpgate for every connection: approve the "
+                                  "waiting connection there and test again." if t["require_approval"] else "")]
+            return False, [f"Warpgate could not log in to the database at {where}. It reports only that the connection "
+                           "to the target failed. Likely causes: the host name or port is wrong, the host cannot be "
+                           "reached from Glovebox, or the user, password or database is wrong. "
+                           "The exact reason is in the Warpgate log: glovebox logs warpgate."]
+    if not ok:
+        return False, [f"Warpgate logged in to {where}, but `select 1` did not return 1."]
+    return True, [f"Warpgate logged in to the database at {where} as {o['username']} with the stored password "
+                  "and `select 1` returned 1."]
+
+
+def test_http(t, seconds):
+    o = t["options"]
+    with probe_ticket(t, False) as ticket:
+        try:
+            r = httpx.get(f"https://{WG_HOST}:8888/", headers={"X-Warpgate-Ticket": ticket},
+                          verify=False, timeout=seconds, follow_redirects=False)
+        except httpx.TimeoutException:
+            return False, [f"No answer within {seconds} seconds from {o['url']}. Check the address, and that "
+                           "Glovebox can reach that network (is a VPN needed?)."]
+        except httpx.HTTPError as e:
+            return False, ["The test could not talk to Warpgate: " + type(e).__name__ + "."]
+    if r.status_code == 502 and r.text.startswith("Bad Gateway"):
+        return False, [f"Warpgate could not reach {o['url']}. The name may not resolve, the port may be closed, "
+                       "there may be a TLS problem (an expired or unknown certificate), or the host may not be "
+                       "reachable from Glovebox. The exact reason is in the Warpgate log: glovebox logs warpgate."]
+    if r.status_code in (401, 403):
+        return False, [f"{o['url']} answered, so it was reached, but it refused the token (status {r.status_code}). "
+                       "Check the token with Change secret, and the header name and prefix with Edit."]
+    if r.status_code >= 500:
+        return False, [f"{o['url']} answered with a server error (status {r.status_code}). It was reached, "
+                       "so the address and the TLS settings are right."]
+    note = " Many APIs answer 404 for their base URL; that is normal." if r.status_code == 404 else ""
+    return True, [f"{o['url']} answered with status {r.status_code} through Warpgate, with the stored header added.{note}"]
+
+
+def test_ssh(t, seconds):
+    o = t["options"]
+    where = f"{o['host']}:{o['port']}"
+    try:
+        k = wgreq("POST", "/ssh/check-host-key", json={"target_id": t["id"]})
+    except HTTPException as e:
+        return False, [explain_unreachable(o, str(e.detail))]
+    pinned = [kh for kh in known_hosts(o["host"], o["port"]) if kh["key_type"] == k["remote_key_type"]]
+    if not pinned:
+        return False, [f"{where} answered, but its host key is not trusted yet, so Warpgate would refuse the "
+                       "connection. Use Host key on the Services page and compare the fingerprint."]
+    if pinned[0]["key_base64"] != k["remote_key_base64"]:
+        return False, [f"{where} answered with a different host key than the one you trusted. Open Host key "
+                       "and compare the fingerprint before trusting it."]
+    with probe_ticket(t, True) as ticket:
+        c = paramiko.SSHClient()
+        c.set_missing_host_key_policy(paramiko.AutoAddPolicy())   # Warpgate's own key, backend network
+        try:
+            c.connect(WG_HOST, port=WG_SSH_PORT, username="ticket-" + ticket, password="ticket",
+                      look_for_keys=False, allow_agent=False, timeout=seconds, banner_timeout=seconds,
+                      auth_timeout=seconds)
+            _, out, _ = c.exec_command("true", timeout=seconds)
+            code = out.channel.recv_exit_status()
+        except TimeoutError:
+            return False, [f"{where} answered, but the login through Warpgate did not finish within {seconds} seconds."]
+        except paramiko.AuthenticationException:
+            return False, [f"{where} answered and its host key is trusted, but Warpgate refused the ticket. "
+                           "The service may have been changed while the test ran; test again."]
+        except (paramiko.SSHException, EOFError, OSError) as e:
+            return False, [f"{where} answered and its host key is trusted, but the login through Warpgate failed "
+                           f"({type(e).__name__}). The exact reason is in the Warpgate log: glovebox logs warpgate."]
+        finally:
+            c.close()
+    if code == -1:
+        # Warpgate accepts the ticket first and then logs in to the server; if that fails the command never runs.
+        return False, [f"Warpgate accepted the ticket, but could not log in to {where} as {o['username']}. "
+                       "The password or key is probably wrong: use Change secret, or check the username with Edit. "
+                       "The exact reason is in the Warpgate log: glovebox logs warpgate."]
+    if code != 0:
+        return False, [f"Warpgate logged in to {where} as {o['username']}, but the command `true` ended with status {code}."]
+    return True, [f"The host key of {where} is trusted, and Warpgate logged in as {o['username']} "
+                  "with the stored password or key and ran a command."]
+
+
+TESTS = {"Ssh": test_ssh, "Postgres": test_postgres, "Http": test_http}
+
+
+def run_test(t, seconds):
+    try:
+        return TESTS[t["options"]["kind"]](t, seconds)
+    except HTTPException as e:
+        return False, [f"The test could not run: {str(e.detail)[:200]}"]
+
+
+@app.post("/test/{name}")
+def test_service(request: Request, name: str, csrf: str = Form(...)):
+    check_csrf(request, csrf)
+    t = target_by_name(name)
+    if t["options"]["kind"] not in TESTS:
+        raise HTTPException(400, "this type of service cannot be tested here")
+    ok, lines = run_test(t, TEST_SECONDS)
+    return page("result", name=name, ok=ok, lines=lines)
+
+
+def after_add(name):
+    """Right after Add: a short test that never blocks or undoes the save."""
+    t = target_by_name(name)
+    if t["options"]["kind"] in ("Postgres", "Http"):
+        try:
+            ok, lines = run_test(t, ADD_TEST_SECONDS)
+            text = f"{name} is saved. Test: {lines[0]}"
+        except Exception:
+            ok, text = False, f"{name} is saved. The test could not run; use Test on its row."
+        NOTICES[name] = {"name": name, "ok": ok, "text": text}
+    return "/?added=" + name
 
 
 # ---------------------------------------------------------------- launcher API

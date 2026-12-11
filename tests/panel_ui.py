@@ -9,8 +9,11 @@ PANEL and PANEL_PASSWORD override the address and the password from .env.
 """
 import os
 import pathlib
+import json
 import re
+import ssl
 import sys
+import urllib.request
 
 from playwright.sync_api import sync_playwright
 
@@ -19,8 +22,18 @@ ENV = dict(line.split("=", 1) for line in (ROOT / ".env").read_text().splitlines
 PANEL = os.environ.get("PANEL") or "http://127.0.0.1:" + ENV.get("GLOVEBOX_PANEL_PORT", "8090")
 PASSWORD = os.environ.get("PANEL_PASSWORD") or ENV["PANEL_PASSWORD"]
 KEY = (ROOT / "demo/id_demo").read_text()
-NAMES = ["ui-ssh", "ui-key", "ui-pg", "ui-api", "ui-gone", "ui-slow"]
+NAMES = ["ui-ssh", "ui-key", "ui-pg", "ui-api", "ui-gone", "ui-slow", "ui-http", "ui-deny"]
+WG_PORT = ENV.get("GLOVEBOX_WARPGATE_PORT", "8888")
 failed = []
+
+
+def wg_api(path):
+    """Read Warpgate's admin API directly, to check what the panel stored there."""
+    ctx = ssl.create_default_context()
+    ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE
+    req = urllib.request.Request(f"https://127.0.0.1:{WG_PORT}/@warpgate/admin/api{path}",
+                                 headers={"X-Warpgate-Token": ENV["WARPGATE_ADMIN_TOKEN"]})
+    return json.load(urllib.request.urlopen(req, context=ctx))
 
 
 def check(what, ok, detail=""):
@@ -154,6 +167,9 @@ with sync_playwright() as p:
     pg.wait_for_load_state()
     add("ui-pg", "postgres", "demo-pg-S3cret", host="demo-pg", port="5432", username="app",
         database="app", tls="Disabled")
+    check("PostgreSQL add: the Services page shows a one-line test result",
+          "ui-pg is saved. Test: Warpgate logged in to the database at demo-pg:5432" in pg.inner_text("body"),
+          pg.inner_text("body")[:300])
     add("ui-api", "http", "token-123", url="https://example.com")
     listed = services()
     check("key, PostgreSQL and HTTP services are listed", {"ui-key", "ui-pg", "ui-api"} <= set(listed), str(listed))
@@ -167,6 +183,198 @@ with sync_playwright() as p:
     pg.click("button.primary")
     pg.wait_for_load_state()
     check("change secret: saved", pg.url.rstrip("/") == PANEL and "ui-key" in pg.inner_text("body"), pg.url)
+
+    print("-- edit a service")
+    # An HTTP service that Warpgate can reach on the backend network: OpenBao root answers
+    # 404, and the panel itself answers 401 to a token it does not know.
+    add("ui-http", "http", "token-http", url="http://openbao:8200", header="X-Test-Token", header_prefix="")
+    check("HTTP add: the page shows a one-line test result",
+          "ui-http is saved. Test: http://openbao:8200 answered with status 404" in pg.inner_text("body"),
+          pg.inner_text("body")[:300])
+    add("ui-deny", "http", "token-deny", url="http://panel:8090")
+    check("HTTP add, token refused: the line says so",
+          "ui-deny is saved." in pg.inner_text("body") and "refused the token (status 401)" in pg.inner_text("body"),
+          pg.inner_text("body")[:300])
+    pg.goto(PANEL + "/")
+    check("each row has Edit and Test",
+          pg.locator("a[href='/edit/ui-pg']").count() == 1 and pg.locator("form[action='/test/ui-pg'] button").count() == 1)
+
+    def field(name):
+        return pg.input_value(f"[name={name}]")
+
+    pg.goto(PANEL + "/edit/ui-pg")
+    src = pg.content()
+    check("edit PostgreSQL: fields are pre-filled",
+          (field("host"), field("port"), field("username"), field("database"), field("tls"))
+          == ("demo-pg", "5432", "app", "app", "Disabled"),
+          str((field("host"), field("port"), field("username"), field("database"), field("tls"))))
+    check("edit: the secret is not in the page source and there is no secret field",
+          "demo-pg-S3cret" not in src and "[name=secret]" not in src and pg.locator("[name=secret]").count() == 0)
+    check("edit: links to Change secret", pg.locator("a[href='/rotate/ui-pg']").count() == 1)
+    check("edit: the name cannot be changed", pg.locator("[name=name]").count() == 0 and pg.locator("[name=kind]").count() == 0)
+    typed("host", "http://example.com", "without http://", "edit: host with a scheme is flagged")
+    typed("host", "my host", "Not allowed in a host name: space", "edit: host with a space is flagged")
+    typed("port", "70000", "1 to 65535", "edit: port out of range is flagged")
+    typed("username", "ap p", "cannot contain spaces", "edit: username with a space is flagged")
+    pg.fill("[name=host]", "demo-pg")
+    pg.fill("[name=port]", "5432")
+    pg.fill("[name=username]", "app")
+    pg.fill("[name=description]", "edited by the test")
+    pg.check("[name=approval]")
+    pg.click("button.primary")
+    pg.wait_for_load_state()
+    check("edit: saved values show on the Services page", "edited by the test" in pg.inner_text("body") and "every connection" in pg.inner_text("body"),
+          pg.inner_text("body")[:300])
+    pg.goto(PANEL + "/edit/ui-pg")
+    check("edit: the saved values are shown again", field("description") == "edited by the test" and pg.is_checked("[name=approval]"))
+    pg.uncheck("[name=approval]")
+    pg.click("button.primary")
+    pg.wait_for_load_state()
+    t = next(x for x in wg_api("/targets") if x["name"] == "ui-pg")
+    check("edit: fields the panel does not manage are kept", t["ticket_requests_disabled"] is True
+          and t["options"]["protocol_version"] == "3.0" and t["options"]["auth"]["password"].startswith("secret://bao/"),
+          str(t)[:300])
+
+    token = csrf()
+
+    def server_edit(name, **form):
+        r = ctx.request.post(f"{PANEL}/edit/{name}", headers={"Origin": PANEL}, form={"csrf": token, **form})
+        return r.status, r.text()
+
+    status, text = server_edit("ui-pg", host="http://h", username="app")
+    check("server rejects an edit with a bad host", status == 400 and "name or IP address" in text, f"{status}")
+    status, text = server_edit("ui-pg", host="demo-pg", port="99999", username="app")
+    check("server rejects an edit with a bad port", status == 400 and "1 to 65535" in text, f"{status}")
+    r = ctx.request.post(f"{PANEL}/edit/ui-pg", form={"csrf": "wrong", "host": "demo-pg", "username": "app"}, headers={"Origin": PANEL})
+    check("an edit without the CSRF token is refused", r.status == 403, str(r.status))
+
+    print("-- HTTP: change the header, OpenBao and Warpgate stay consistent")
+    pg.goto(PANEL + "/edit/ui-api")
+    src = pg.content()
+    check("edit HTTP: fields are pre-filled", (field("url"), field("header"), field("header_prefix")) == ("https://example.com", "Authorization", "Bearer "))
+    check("edit HTTP: the token is not in the page source", "token-123" not in src)
+    pg.fill("[name=header]", "X-Api-Key")
+    pg.fill("[name=header_prefix]", "")
+    pg.click("button.primary")
+    pg.wait_for_load_state()
+    h = next(x for x in wg_api("/targets") if x["name"] == "ui-api")["options"]["headers"]
+    check("header renamed: Warpgate sends the stored token under the new name", h == {"X-Api-Key": "token-123"}, str(h))
+    pg.goto(PANEL + "/rotate/ui-api")
+    pg.fill("[name=secret]", "token-456")
+    pg.click("button.primary")
+    pg.wait_for_load_state()
+    h = next(x for x in wg_api("/targets") if x["name"] == "ui-api")["options"]["headers"]
+    check("change secret afterwards uses the new header name", h == {"X-Api-Key": "token-456"}, str(h))
+    pg.goto(PANEL + "/edit/ui-api")
+    pg.fill("[name=header]", "Authorization")
+    pg.fill("[name=header_prefix]", "Token ")
+    pg.fill("[name=url]", "https://example.org")
+    pg.click("button.primary")
+    pg.wait_for_load_state()
+    t = next(x for x in wg_api("/targets") if x["name"] == "ui-api")
+    check("header, prefix and URL changed together", t["options"]["headers"] == {"Authorization": "Token token-456"}
+          and t["options"]["url"] == "https://example.org", str(t["options"]["headers"]))
+
+    print("-- SSH: a new host or port needs a new trusted host key")
+    known = lambda h: [k for k in wg_api("/ssh/known-hosts") if k["host"] == h and k["port"] == 2222]
+    check("before: demo-ssh and demo-ssh-key are pinned", known("demo-ssh") and known("demo-ssh-key"))
+    pg.goto(PANEL + "/edit/ui-ssh")
+    pg.fill("[name=description]", "same host")
+    pg.click("button.primary")
+    pg.wait_for_load_state()
+    check("same host and port: no trust page", "Trust host key" not in pg.inner_text("body") and known("demo-ssh"))
+    pg.goto(PANEL + "/edit/ui-ssh")
+    pg.fill("[name=host]", "demo-ssh-key")
+    pg.click("button.primary")
+    pg.wait_for_load_state()
+    check("new host: the Trust host key page opens", "Trust host key for ui-ssh" in pg.inner_text("body")
+          and "SHA256:" in pg.inner_text("body"), pg.inner_text("body")[:200])
+    check("the old host's key is no longer pinned", not known("demo-ssh"))
+    check("another service still uses demo-ssh-key, so its key stays", bool(known("demo-ssh-key")))
+    check("a key already trusted for another service is recognised", "matches the trusted key" in pg.inner_text("body"))
+    pg.goto(PANEL + "/edit/ui-ssh")
+    pg.fill("[name=host]", "demo-ssh")
+    pg.click("button.primary")
+    pg.wait_for_load_state()
+    check("a new key to trust offers a way back, not Cancel and delete",
+          pg.locator("a[href='/edit/ui-ssh']").count() == 1 and pg.locator("form[action='/delete/ui-ssh']").count() == 0)
+    pg.click("button.primary")
+    pg.wait_for_load_state()
+    check("back to the old host: trusted again", bool(known("demo-ssh")) and "ui-ssh" in services())
+    pg.goto(PANEL + "/edit/ui-ssh")
+    pg.fill("[name=host]", "no-such-host.invalid")
+    pg.click("button.primary")
+    pg.wait_for_load_state()
+    body = pg.inner_text("body")
+    check("new host that does not resolve: saved, and says so", "changes are saved" in body and "does not resolve" in body, body[:300])
+    check("the old pinned key is gone when no other service uses it", not known("demo-ssh"))
+
+    print("-- test connection")
+
+    def tested(name):
+        pg.goto(PANEL + "/")
+        pg.locator(f"form[action='/test/{name}'] button").click()
+        pg.wait_for_load_state()
+        return pg.inner_text("body")
+
+    body = tested("ui-ssh")
+    check("SSH, host does not resolve: plain message", "It does not work." in body and "does not resolve" in body, body[:300])
+    pg.goto(PANEL + "/edit/ui-ssh")
+    pg.fill("[name=host]", "demo-ssh")
+    pg.click("button.primary")
+    pg.wait_for_load_state()
+    pg.click("button.primary")
+    pg.wait_for_load_state()
+    body = tested("ui-ssh")
+    check("SSH password: login through Warpgate works", "It works." in body and "logged in as demo" in body, body[:300])
+    body = tested("ui-key")
+    check("SSH key: login through Warpgate works", "It works." in body and "logged in as deploy" in body, body[:300])
+    body = tested("ui-pg")
+    check("PostgreSQL: Warpgate logs in and select 1 returns 1", "It works." in body and "select 1" in body and "returned 1" in body, body[:300])
+    body = tested("ui-http")
+    check("HTTP: the upstream status is reported", "It works." in body and "status 404" in body, body[:300])
+    body = tested("ui-deny")
+    check("HTTP 401: reached, but the token was refused", "It does not work." in body and "refused the token (status 401)" in body, body[:300])
+    pg.goto(PANEL + "/edit/ui-pg")
+    check("the Edit page has a Test button", pg.locator("form[action='/test/ui-pg'] button").count() == 1)
+
+    pg.goto(PANEL + "/rotate/ui-ssh")
+    pg.fill("[name=secret]", "wrong-password")
+    pg.click("button.primary")
+    pg.wait_for_load_state()
+    body = tested("ui-ssh")
+    check("SSH, wrong password: plain message", "It does not work." in body and "could not log in to demo-ssh:2222 as demo" in body, body[:300])
+    check("the result shows no secret or ticket", "wrong-password" not in body and "ticket-" not in body)
+    pg.goto(PANEL + "/rotate/ui-ssh")
+    pg.fill("[name=secret]", "demo-ssh-S3cret")
+    pg.click("button.primary")
+    pg.wait_for_load_state()
+    check("SSH, right password again: works", "It works." in tested("ui-ssh"))
+
+    pg.goto(PANEL + "/rotate/ui-pg")
+    pg.fill("[name=secret]", "wrong-password")
+    pg.click("button.primary")
+    pg.wait_for_load_state()
+    body = tested("ui-pg")
+    check("PostgreSQL, wrong password: plain message", "It does not work." in body and "could not log in to the database at demo-pg:5432" in body, body[:300])
+    check("PostgreSQL failure shows no secret or ticket", "wrong-password" not in body and "ticket-" not in body)
+    pg.goto(PANEL + "/rotate/ui-pg")
+    pg.fill("[name=secret]", "demo-pg-S3cret")
+    pg.click("button.primary")
+    pg.wait_for_load_state()
+    pg.goto(PANEL + "/edit/ui-pg")
+    pg.fill("[name=host]", "no-such-host.invalid")
+    pg.click("button.primary")
+    pg.wait_for_load_state()
+    body = tested("ui-pg")
+    check("PostgreSQL, unreachable host: plain message", "It does not work." in body and "no-such-host.invalid:5432" in body, body[:300])
+    pg.goto(PANEL + "/edit/ui-pg")
+    pg.fill("[name=host]", "demo-pg")
+    pg.click("button.primary")
+    pg.wait_for_load_state()
+    check("PostgreSQL works again after the host is corrected", "It works." in tested("ui-pg"))
+    left = [x["description"] for x in wg_api("/tickets") if x["description"] == "panel test"]
+    check("tests leave no ticket behind", not left, str(left))
 
     print("-- the server checks too, for requests that skip the browser")
     token = csrf()
@@ -188,7 +396,7 @@ with sync_playwright() as p:
     check("rejected requests saved nothing", "ui-x" not in services())
 
     print("-- delete")
-    for n in ["ui-ssh", "ui-key", "ui-pg", "ui-api"]:
+    for n in ["ui-ssh", "ui-key", "ui-pg", "ui-api", "ui-http", "ui-deny"]:
         pg.goto(PANEL + "/")
         pg.locator(f"form[action='/delete/{n}'] button").click()
         pg.wait_for_load_state()

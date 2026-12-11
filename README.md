@@ -128,6 +128,12 @@ The host-key check for a new SSH service:
 ![The panel asks you to compare the server's host-key fingerprint before trusting it](docs/img/panel-trust.png)
 
 **Change secret** rotates a password, key or token. New sessions pick it up immediately.
+**Edit** changes everything except the name, the type and the secret: description, host, port, user,
+database, TLS mode, URL, header and the approval setting. Open tickets stay valid and use the new
+settings. If an SSH service gets a new host or port, you are asked to trust the new host key.
+**Test** checks the real path through Warpgate: a login to the SSH server, a `select 1` on the
+database, or a request to the API's base URL, and says in plain words what failed. The panel also
+runs it right after you add a PostgreSQL or HTTP service.
 **Delete** removes the service, its secret, its pinned host key and its open tickets.
 
 Every sandbox session gets a ticket for each service, valid for 4 hours (`--ttl` to change).
