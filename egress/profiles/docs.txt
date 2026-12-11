@@ -1,0 +1,19 @@
+# Profile "docs": read-only documentation sites, added to allowlist.txt for one session with
+#   glovebox --allow docs claude
+# A session with this profile gets no services unless you insist (see README, "Profiles").
+# One domain per line. A leading dot also matches subdomains.
+#
+# Deliberately not here: github.com, api.github.com, raw.githubusercontent.com, gist.github.com,
+# pastebin.com and other paste sites. Anyone can write content there, so a page can carry a
+# prompt injection, and the agent could also write to them, so they are a way to send data out.
+# For the same reason this list has no sites where anyone can publish docs (docs.rs, pkg.go.dev,
+# readthedocs.io).
+learn.microsoft.com
+docs.python.org
+developer.mozilla.org
+docs.github.com
+docs.docker.com
+nodejs.org
+www.postgresql.org
+man7.org
+kubernetes.io

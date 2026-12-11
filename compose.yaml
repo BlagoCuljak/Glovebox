@@ -17,6 +17,7 @@ volumes:
   bao-init: {}
   warpgate-data: {}
   agent-home: {}
+  agent-home-allow: {}   # home of --allow sessions, kept apart from agent-home
 
 services:
   openbao:
@@ -64,7 +65,7 @@ services:
         aliases: [warpgate]
       outside: {}
     ports:
-      - "127.0.0.1:8888:8888"   # admin UI for the human, localhost only
+      - "127.0.0.1:${GLOVEBOX_WARPGATE_PORT:-8888}:8888"   # admin UI for the human, localhost only
     restart: unless-stopped
 
   panel:
@@ -72,12 +73,13 @@ services:
     environment:
       WARPGATE_ADMIN_TOKEN: ${WARPGATE_ADMIN_TOKEN}
       PANEL_PASSWORD: ${PANEL_PASSWORD:?set in .env}
+      WARPGATE_PUBLIC_PORT: ${GLOVEBOX_WARPGATE_PORT:-8888}
     volumes:
       - bao-init:/state            # OpenBao unseal key + root token (see README)
     depends_on: [openbao, warpgate]
     networks: [backend, panelui]
     ports:
-      - "127.0.0.1:8090:8090"     # the web UI, localhost only
+      - "127.0.0.1:${GLOVEBOX_PANEL_PORT:-8090}:8090"     # the web UI, localhost only
     read_only: true
     tmpfs: [/tmp]
     cap_drop: [ALL]
@@ -99,13 +101,16 @@ services:
   agent:
     profiles: [agent]
     build: ./agent
-    image: glovebox-agent
+    image: ${COMPOSE_PROJECT_NAME:-glovebox}-agent
     networks: [agentnet]           # only Warpgate + egress proxy are reachable
     environment:
       HTTPS_PROXY: http://egress:3128
       HTTP_PROXY: http://egress:3128
       NO_PROXY: warpgate
       NODE_USE_ENV_PROXY: "1"
+    extra_hosts:                   # served by the local forwarder for a GitHub service (agent/forward.js)
+      - github.localhost:127.0.0.1
+      - api.github.localhost:127.0.0.1
     volumes:
       - ${AGENTBOX_WORKDIR:-./.nowork}:/work
       - ${AGENTBOX_SESSION:-./.nosession}:/broker:ro
@@ -146,3 +151,13 @@ services:
       POSTGRES_PASSWORD: ${DEMO_PG_PASSWORD:-demo-pg-S3cret}
       POSTGRES_DB: app
     networks: [outside]
+
+  demo-github:                     # a stand-in for github.com and api.github.com, see the file
+    profiles: [demo]
+    build: ./tests/fake-github
+    image: ${COMPOSE_PROJECT_NAME:-glovebox}-demo-github
+    environment:
+      FAKE_GITHUB_TOKEN: ${DEMO_GITHUB_TOKEN:-demo-github-T0ken}
+    networks:
+      outside:
+        aliases: [demo-github, api.demo-github]

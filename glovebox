@@ -9,19 +9,35 @@
 #       --no-services      no services at all
 #       --ttl MINUTES      ticket lifetime (default 240)
 #       --workdir DIR      folder to mount as /work (default: current folder)
+#       --allow PROFILE    also allow the sites in egress/profiles/PROFILE.txt (repeat, or a,b);
+#                          implies --no-services; with --services, add --i-understand-the-risk
 #   glovebox list                  list services
 #   glovebox panel                 print the web UI addresses and passwords
 #   glovebox up | down | status | logs [service]
-#   glovebox demo                  start demo SSH (password + key) and PostgreSQL servers to try it
+#   glovebox reload                apply changes to egress/allowlist.txt (restarts the proxy)
+#   glovebox demo                  start demo SSH (password + key), PostgreSQL and fake GitHub servers
 #   glovebox update                rebuild the sandbox image (newer Claude Code / Codex)
+#   glovebox init                  write a .glovebox file in this folder: the services its sessions get
+#   glovebox backup [FILE]         archive the secrets, services and .env (--encrypt, --with-logins,
+#                                  --no-recordings); restore FILE [--yes] puts a backup back
 set -euo pipefail
 
 GB_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
-PANEL="http://127.0.0.1:8090"
-STATE_ROOT="${XDG_STATE_HOME:-$HOME/.local/state}/glovebox"
-compose() { docker compose -f "$GB_DIR/compose.yaml" "$@"; }
 die() { echo "glovebox: $*" >&2; exit 1; }
-envval() { sed -n "s/^$1=//p" "$GB_DIR/.env"; }
+envval() { [ -f "$GB_DIR/.env" ] && sed -n "s/^$1=//p" "$GB_DIR/.env"; }
+# .env may move the ports and rename the project (COMPOSE_PROJECT_NAME), and compose.local.yaml
+# may override anything else, so a second copy can run beside the first. See tests/devstack.sh.
+PANEL_PORT="$(envval GLOVEBOX_PANEL_PORT || true)"; PANEL_PORT="${PANEL_PORT:-8090}"
+WG_PORT="$(envval GLOVEBOX_WARPGATE_PORT || true)"; WG_PORT="${WG_PORT:-8888}"
+PROJECT="$(envval COMPOSE_PROJECT_NAME || true)"; PROJECT="${PROJECT:-glovebox}"
+PANEL="http://127.0.0.1:$PANEL_PORT"
+STATE_ROOT="${XDG_STATE_HOME:-$HOME/.local/state}/$PROJECT"
+compose() {
+  local files=(-f "$GB_DIR/compose.yaml")
+  [ -f "$GB_DIR/compose.local.yaml" ] && files+=(-f "$GB_DIR/compose.local.yaml")
+  [ -n "${GB_COMPOSE_EXTRA:-}" ] && files+=(-f "$GB_COMPOSE_EXTRA")   # a --allow session's network
+  docker compose "${files[@]}" "$@"
+}
 panel_curl() { curl -fsS -u "admin:$(envval PANEL_PASSWORD)" "$@"; }
 
 ensure_up() {
@@ -41,7 +57,7 @@ cmd_list() {
   ensure_up
   panel_curl "$PANEL/api/services" | python3 -c 'import sys,json
 rows = json.load(sys.stdin)
-if not rows: print("no services yet; add some at http://127.0.0.1:8090")
+if not rows: print("no services yet; add some in the panel (see: glovebox panel)")
 for s in rows:
     tag = "  [approval]" if s["approval"] else ""
     print("{name:24} {kind:9} {where}{t}  {description}".format(t=tag, **s))'
@@ -49,19 +65,185 @@ for s in rows:
 
 cmd_panel() {
   cat <<MSG
-Panel (add/remove services):  http://127.0.0.1:8090                        admin / $(envval PANEL_PASSWORD)
+Panel (add/remove services):  $PANEL                        admin / $(envval PANEL_PASSWORD)
 Warpgate (approvals, recordings, audit):
-                              https://127.0.0.1:8888/@warpgate/admin     admin / $(envval WARPGATE_ADMIN_PASSWORD)
+                              https://127.0.0.1:$WG_PORT/@warpgate/admin     admin / $(envval WARPGATE_ADMIN_PASSWORD)
 MSG
 }
 
+# ---- per-session allowlists: glovebox --allow PROFILE ----
+# A session started with --allow gets its own squid proxy, which allows egress/allowlist.txt plus
+# the profiles, on its own internal Docker network. The sandbox joins only that network, not
+# agentnet, so other sessions cannot reach that proxy (or a relay the agent might run), and the
+# session cannot reach theirs. Sessions without --allow keep using the shared proxy as before.
+PROFILES_DIR="$GB_DIR/egress/profiles"
+
+profile_list() {
+  local f names=()
+  for f in "$PROFILES_DIR"/*.txt; do [ -e "$f" ] && names+=("$(basename "$f" .txt)"); done
+  echo "${names[*]:-none}"
+}
+
+# Print the domains of the profiles named in $1 (comma-separated), one per line.
+# Dies on an unknown profile or a line that is not a domain; call it once outside $(...) first.
+profile_domains() {
+  local name f bad names=()
+  IFS=, read -ra names <<<"$1"
+  for name in "${names[@]}"; do
+    case "$name" in ""|*[!A-Za-z0-9_-]*) die "bad profile name '$name'; available: $(profile_list)" ;; esac
+    f="$PROFILES_DIR/$name.txt"
+    [ -f "$f" ] || die "unknown allowlist profile '$name'; available: $(profile_list) (files in $PROFILES_DIR)"
+    bad=$(sed -e 's/#.*//' -e 's/[[:space:]]//g' "$f" | grep -v '^$' | grep -vE '^\.?[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$' | head -1 || true)
+    [ -z "$bad" ] || die "$f: '$bad' is not a domain name"
+    sed -e 's/#.*//' -e 's/[[:space:]]//g' "$f" | grep -v '^$' || true
+  done
+}
+
+# Docker network of this project, by its name in compose.yaml.
+project_net() {
+  docker network ls -q --filter "label=com.docker.compose.project=$PROJECT" --filter "label=com.docker.compose.network=$1" | head -1
+}
+project_container() {
+  docker ps -q --filter "label=com.docker.compose.project=$PROJECT" --filter "label=com.docker.compose.service=$1" | head -1
+}
+
+# Create the internal network $1 on the first free /28 in GLOVEBOX_SESSION_SUBNETS (.env),
+# skipping ranges used by other Docker networks or by routes on this machine. Docker refuses
+# overlapping networks, so two launchers racing for the same range just move on to the next.
+session_net_create() {
+  local net="$1" base used cands sub err=""; shift
+  base="$(envval GLOVEBOX_SESSION_SUBNETS || true)"; base="${base:-10.250.0.0/22}"
+  used=$( { docker network ls -q | xargs -r docker network inspect -f '{{range .IPAM.Config}}{{.Subnet}} {{end}}'
+            ip -4 route 2>/dev/null | awk '$1 ~ /\//{print $1}'; } 2>/dev/null || true)
+  cands=$(python3 - "$base" "$used" <<'PY'
+import ipaddress, sys
+try:
+    base = ipaddress.ip_network(sys.argv[1], strict=False)
+except ValueError:
+    sys.exit(0)
+used = []
+for w in sys.argv[2].split():
+    try:
+        n = ipaddress.ip_network(w, strict=False)
+    except ValueError:
+        continue
+    if n.version == 4:
+        used.append(n)
+if base.version == 4 and base.prefixlen <= 28:
+    for s in base.subnets(new_prefix=28):
+        if not any(s.overlaps(u) for u in used):
+            print(s)
+PY
+)
+  for sub in $cands; do
+    err=$(docker network create --internal --subnet "$sub" "$@" "$net" 2>&1 >/dev/null) && return 0
+  done
+  echo "glovebox: no free /28 for the session network in $base${err:+ ($err)}." >&2
+  echo "glovebox: set GLOVEBOX_SESSION_SUBNETS in $GB_DIR/.env to a free private range, e.g. 10.250.0.0/22" >&2
+  return 1
+}
+
+# Remove a session's proxy, network and files; also stops its sandbox if that is still running.
+session_egress_down() {
+  local sid="$1" net="$PROJECT-sess-$1" c svc
+  docker rm -f "$PROJECT-egress-$sid" >/dev/null 2>&1 || true
+  for c in $(docker network inspect -f '{{range .Containers}}{{.Name}} {{end}}' "$net" 2>/dev/null); do
+    svc=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.service"}}' "$c" 2>/dev/null || true)
+    if [ "$svc" = agent ]; then docker rm -f "$c" >/dev/null 2>&1 || true
+    else docker network disconnect -f "$net" "$c" >/dev/null 2>&1 || true; fi
+  done
+  docker network rm "$net" >/dev/null 2>&1 || true
+  rm -rf "${STATE_ROOT:?}/$sid.egress"
+}
+
+# Clean up after launchers that were killed (kill -9) before their trap ran; with "all", every
+# session of this project (for glovebox down).
+session_egress_sweep() {
+  local net sid pid
+  for net in $(docker network ls --filter "label=glovebox.project=$PROJECT" --format '{{.Name}}' 2>/dev/null); do
+    sid=$(docker network inspect -f '{{index .Labels "glovebox.session"}}' "$net" 2>/dev/null || true)
+    pid=$(docker network inspect -f '{{index .Labels "glovebox.pid"}}' "$net" 2>/dev/null || true)
+    [ -n "$sid" ] || continue
+    if [ "${1:-}" != all ] && [ -n "$pid" ] && [ -d "/proc/$pid" ]; then continue; fi
+    session_egress_down "$sid"
+    # What the killed launcher's own trap would have done: revoke tickets, remove the bundle.
+    panel_curl -X DELETE "$PANEL/api/sessions/$sid" >/dev/null 2>&1 || true
+    rm -rf "${STATE_ROOT:?}/$sid"
+  done
+}
+
+# Start the session's own proxy. $1 = session id, $2 = profiles, $3 = 1 if the session has services.
+# Writes the compose override that moves the sandbox onto the session network to $STATE_ROOT/$1.egress.
+# The override also gives it a home volume of its own, so that it cannot leave files (shell rc,
+# Claude settings and hooks) for the sessions that have services; you log in there once more.
+session_egress_up() {
+  local sid="$1" dir="$STATE_ROOT/$1.egress" net="$PROJECT-sess-$1" px="$PROJECT-egress-$1"
+  local labels=(--label "glovebox.project=$PROJECT" --label "glovebox.session=$sid" --label "glovebox.pid=$$")
+  local image outside wg
+  session_egress_sweep
+  mkdir -p "$dir" && chmod 755 "$dir"
+  { sed -e 's/#.*//' -e 's/[[:space:]]//g' "$GB_DIR/egress/allowlist.txt"; profile_domains "$2"; } \
+    | grep -v '^$' | sort -u >"$dir/allowlist.txt"
+  chmod 644 "$dir/allowlist.txt"
+  cat >"$dir/compose.yaml" <<EOF
+services:
+  agent:
+    networks: !override [glovebox_session]
+    volumes:
+      - agent-home-allow:/home/agent
+networks:
+  glovebox_session:
+    name: $net
+    external: true
+EOF
+  session_net_create "$net" "${labels[@]}" || return 1
+  image=$(docker inspect -f '{{.Image}}' "$(project_container egress)" 2>/dev/null || echo ubuntu/squid:latest)
+  outside=$(project_net outside); [ -n "$outside" ] || { echo "glovebox: network 'outside' not found" >&2; return 1; }
+  docker create --name "$px" "${labels[@]}" --network "$net" --network-alias egress \
+    --security-opt no-new-privileges:true --restart no \
+    -v "$GB_DIR/egress/squid.conf:/etc/squid/squid.conf:ro" -v "$dir/allowlist.txt:/etc/squid/allowlist.txt:ro" \
+    "$image" >/dev/null || return 1
+  docker network connect "$outside" "$px" && docker start "$px" >/dev/null || return 1
+  if [ "$3" = 1 ]; then   # only with --i-understand-the-risk: the sandbox also needs Warpgate
+    wg=$(project_container warpgate); [ -n "$wg" ] || { echo "glovebox: Warpgate is not running" >&2; return 1; }
+    docker network connect --alias warpgate "$net" "$wg" || return 1
+  fi
+  for _ in $(seq 1 50); do
+    docker exec "$px" bash -c 'exec 3<>/dev/tcp/127.0.0.1/3128' 2>/dev/null && return 0
+    sleep 0.2
+  done
+  echo "glovebox: the session proxy did not start; its log:" >&2
+  docker logs --tail 20 "$px" >&2 2>&1 || true
+  return 1
+}
+
+# The shared proxy reads allowlist.txt only when it starts. Restart it if the file (or squid.conf)
+# changed since then, so an edit applies without the user having to know that.
+egress_refresh() {
+  local c started newest
+  c=$(project_container egress); [ -n "$c" ] || return 0
+  started=$(date -d "$(docker inspect -f '{{.State.StartedAt}}' "$c" 2>/dev/null)" +%s 2>/dev/null) || return 0
+  newest=$(stat -c %Y "$GB_DIR/egress/allowlist.txt" "$GB_DIR/egress/squid.conf" 2>/dev/null | sort -n | tail -1) || return 0
+  if [ -n "$newest" ] && [ "$newest" -gt "$started" ]; then
+    echo "glovebox: egress/allowlist.txt changed; restarting the proxy (open connections of running sessions drop once)" >&2
+    docker restart "$c" >/dev/null
+    for _ in $(seq 1 50); do
+      docker exec "$c" bash -c 'exec 3<>/dev/tcp/127.0.0.1/3128' 2>/dev/null && return 0
+      sleep 0.2
+    done
+  fi
+}
+
 cmd_run() {
-  local services="__all__" ttl=240 workdir="$PWD"
+  local services="__all__" ttl=240 workdir="$PWD" ttl_cli=0
+  local allow="" services_given=0 risk=0 extra_sites=""
   while [ $# -gt 0 ]; do
     case "$1" in
-      --services) services="$2"; shift 2 ;;
+      --services) services="$2"; services_given=1; shift 2 ;;
+      --allow) allow="${allow:+$allow,}$2"; shift 2 ;;
+      --i-understand-the-risk) risk=1; shift ;;
       --no-services) services=""; shift ;;
-      --ttl) ttl="$2"; shift 2 ;;
+      --ttl) ttl="$2"; ttl_cli=1; shift 2 ;;
       --workdir) workdir="$(cd "$2" && pwd)"; shift 2 ;;
       --) shift; break ;;
       -*) die "unknown option $1 (see: glovebox help)" ;;
@@ -77,10 +259,51 @@ cmd_run() {
     echo "glovebox: note: $workdir contains .env files; the agent can read them." >&2
   fi
 
+  if [ -n "$allow" ]; then
+    profile_domains "$allow" >/dev/null   # dies on an unknown profile
+    extra_sites=$(profile_domains "$allow" | sort -u | paste -sd, - | sed 's/,/, /g')
+    if [ "$services_given" = 1 ] && [ -n "$services" ] && [ "$risk" = 0 ]; then
+      die "refusing --allow together with --services.
+  --allow lets this session read more of the web, and any page it reads can carry instructions for
+  the agent. With your servers in the same session, such a page could make the agent read data
+  from them and send it to a site on the list. Run two sessions instead: one with --allow and no
+  services, one with services and the base allowlist. To do it anyway, add --i-understand-the-risk."
+    fi
+    [ "$services_given" = 1 ] || services=""   # --allow means --no-services unless said otherwise
+  fi
+
+  # .glovebox in the mounted folder: command-line options win over it, and it wins over "all".
+  local pf="$workdir/.glovebox" pf_has_services=0 pf_services="" pf_ttl="" pf_out k v svc_why="default"
+  if [ -e "$pf" ] || [ -L "$pf" ]; then
+    { [ -f "$pf" ] && [ ! -L "$pf" ]; } || die "$pf must be a regular file, not a link or a folder"
+    pf_out=$(project_file_read "$pf") || exit 1
+    while IFS=$'\t' read -r k v; do
+      case "$k" in services) pf_has_services=1; pf_services="$v" ;; ttl) pf_ttl="$v" ;; esac
+    done <<<"$pf_out"
+  fi
+
   ensure_up
+  if [ "$services" = "__all__" ] && [ "$pf_has_services" = 1 ]; then
+    local avail s
+    avail=$(panel_curl "$PANEL/api/services" | python3 -c 'import sys,json; print(" ".join(s["name"] for s in json.load(sys.stdin)))')
+    for s in ${pf_services//,/ }; do
+      case " $avail " in
+        *" $s "*) ;;
+        *) die "$pf names the service \"$s\", which is not in the panel. Available: ${avail:-none registered}" ;;
+      esac
+    done
+    services="$pf_services"; svc_why="from $pf"
+  elif [ "$services" != "__all__" ]; then
+    svc_why="from the command line"
+    [ ! -f "$pf" ] || svc_why="$svc_why; $pf is ignored for services"
+  fi
+  if [ "$ttl_cli" = 0 ] && [ -n "$pf_ttl" ]; then ttl="$pf_ttl"; fi
+  [ -n "$allow" ] || egress_refresh
   if [ "$services" = "__all__" ]; then
     services=$(panel_curl "$PANEL/api/services" | python3 -c 'import sys,json; print(",".join(s["name"] for s in json.load(sys.stdin)))')
+    svc_why="all services in the panel, the default"
   fi
+  if [ -n "$allow" ] && [ "$services_given" = 0 ]; then svc_why="--allow means no services"; fi
   local body resp sid sess
   body=$(python3 -c 'import json,sys; print(json.dumps({"services":[s for s in sys.argv[1].split(",") if s],"ttl_minutes":int(sys.argv[2]),"label":sys.argv[3]}))' \
     "$services" "$ttl" "$(basename "$workdir")")
@@ -92,11 +315,17 @@ cmd_run() {
   mkdir -p "$sess" && chmod 700 "$STATE_ROOT" && chmod 755 "$sess"
   # shellcheck disable=SC2064
   trap "panel_curl -X DELETE '$PANEL/api/sessions/$sid' >/dev/null 2>&1 || echo 'glovebox: could not revoke $sid; revoke it in the panel' >&2; rm -rf '$sess'" EXIT
+  if [ -n "$allow" ]; then
+    # Add the proxy cleanup in front of the trap above (sid is s-<hex>, safe inside its quotes).
+    eval "$(trap -p EXIT | sed "s/^trap -- '/trap -- 'session_egress_down $sid; /")"
+    session_egress_up "$sid" "$allow" "$([ -n "$services" ] && echo 1 || echo 0)" || die "could not start the session proxy"
+  fi
 
   python3 - "$resp" "$sess" <<'PY'
 import json, os, re, sys
 d = json.loads(sys.argv[1]); out = sys.argv[2]
 ssh, pg, env = [], [], []
+fwd, next_port, github = [], 9801, None   # routes for the local forwarder (agent/forward.js)
 md = ["# Brokered services (glovebox)", "",
       "You are running in a sandbox. You can use the services below; a broker injects the",
       "credentials, so you never see them and must not try to obtain them. Connections are recorded.",
@@ -117,8 +346,32 @@ for s in d["services"]:
         md.append(f"- **{n}** (PostgreSQL){desc}: `psql service={n}` or libpq URL `postgresql:///?service={n}`.")
     elif k == "Http":
         env.append(f"{var}={t}")
-        md.append(f"- **{n}** (HTTP API){desc}: `curl -k -H \"X-Warpgate-Ticket: ${var}\" https://warpgate:8888/<path>` "
-                  "(the broker adds authentication).")
+        fwd.append({"port": next_port, "ticket": t})
+        md.append(f"- **{n}** (HTTP API){desc}: `curl http://127.0.0.1:{next_port}/<path>`, or any HTTP client with "
+                  f"base URL `http://127.0.0.1:{next_port}`. The broker adds authentication. "
+                  f"Also: `curl -k -H \"X-Warpgate-Ticket: ${var}\" https://warpgate:8888/<path>`.")
+        next_port += 1
+    elif k == "GitHub" and github:
+        md.append(f"- **{n}** (GitHub){desc}: not usable in this session; only one GitHub service per session "
+                  f"({github} is wired). Start with `glovebox --services {n},...` to use this one.")
+    elif k == "GitHub":
+        # git and gh talk to the local forwarder on github.localhost (port 80), which adds the
+        # tickets; Warpgate adds the token. gh treats github.localhost as a plain-HTTP GitHub with
+        # its API on api.github.localhost. git rewrites github.com remotes there, from the
+        # environment, so no git config file is changed.
+        github = n
+        fwd += [{"port": 80, "host": "github.localhost", "ticket": t, "strip_auth": True},
+                {"port": 80, "host": "api.github.localhost", "ticket": s["api_ticket"], "strip_auth": True}]
+        rewrites = ["https://github.com/", "git@github.com:", "ssh://git@github.com/"]
+        env += ["GH_HOST=github.localhost", "GH_TOKEN=held-by-the-broker", "GH_NO_UPDATE_NOTIFIER=1",
+                "GIT_TERMINAL_PROMPT=0", f"GIT_CONFIG_COUNT={len(rewrites)}"]
+        for i, old in enumerate(rewrites):
+            env += [f"GIT_CONFIG_KEY_{i}=url.http://github.localhost/.insteadOf", f"GIT_CONFIG_VALUE_{i}={old}"]
+        md.append(f"- **{n}** (GitHub){desc}: `git clone/fetch/pull/push` with the normal "
+                  "`https://github.com/OWNER/REPO.git` URL, and `gh` (`gh pr list`, `gh pr create`, `gh issue list`, "
+                  "`gh api ...`). The broker adds the token; you have none and must not look for one. "
+                  "git shows github.com remotes as `http://github.localhost/...`; that is the broker, leave it. "
+                  "Clone with `git clone https://github.com/...`, not `gh repo clone`, which would save the local address.")
 if not d["services"]:
     md.append("- (none in this session)")
 md += ["", f"Access expires at {d['expiry']} UTC."]
@@ -127,20 +380,431 @@ def w(name, lines):
     with open(p, "w") as f: f.write("\n".join(lines) + "\n")
     os.chmod(p, 0o644)
 w("ssh_config", ssh); w("pg_service.conf", pg); w("env", env); w("BROKER.md", md)
+if fwd:
+    w("forward.json", [json.dumps(fwd)])
 PY
 
   local n; n=$(python3 -c 'import json,sys; print(len(json.loads(sys.argv[1])["services"]))' "$resp")
   echo "glovebox: sandbox session $sid with $n service(s), expires in ${ttl}m" >&2
+  echo "glovebox: services: $(python3 -c 'import json,sys; print(", ".join(s["service"] for s in json.loads(sys.argv[1])["services"]) or "none")' "$resp") ($svc_why); extra sites: ${extra_sites:-none}${allow:+ (--allow $allow)}" >&2
   local extra=()
   [ -d "$workdir/.git/hooks" ] && extra+=(-v "$workdir/.git/hooks:/work/.git/hooks:ro")
+  # Read-only, so the agent can't edit it to widen what the next session gets.
+  [ -f "$pf" ] && extra+=(-v "$pf:/work/.glovebox:ro")
   [ -t 0 ] || extra+=(-T)
+  [ -z "$allow" ] || export GB_COMPOSE_EXTRA="$STATE_ROOT/$sid.egress/compose.yaml"
   AGENTBOX_WORKDIR="$workdir" AGENTBOX_SESSION="$sess" \
     compose --profile agent run --rm --quiet-pull "${extra[@]}" agent "$@" 2> >(grep -vE '^ *(Container|Network|Volume) ' >&2)
 }
 
+# ---- project file: .glovebox in the mounted folder ----
+# Ticket lifetime from the file may not exceed the default, so a file that appears in the
+# folder (made by an agent, or pulled in with a repository) can narrow access but not widen it.
+GB_MAX_FILE_TTL=240
+
+# Prints "services<TAB>a,b" and "ttl<TAB>N" for the keys the file sets. Exits 1 with a message
+# on any error.
+project_file_read() {  # $1 = file
+  python3 -I - "$1" "$GB_MAX_FILE_TTL" <<'PY'
+import re, sys
+path, max_ttl = sys.argv[1], int(sys.argv[2])
+allowed = ("services", "ttl")
+name_re = re.compile(r"^[a-z0-9][a-z0-9-]{0,40}$")
+def bad(n, msg):
+    sys.exit(f"glovebox: {path}, line {n}: {msg}")
+seen = {}
+try:
+    lines = open(path, encoding="utf-8").read().splitlines()
+except (OSError, UnicodeDecodeError) as e:
+    sys.exit(f"glovebox: cannot read {path}: {e}")
+for n, raw in enumerate(lines, 1):
+    line = raw.split("#", 1)[0].strip()
+    if not line:
+        continue
+    if "=" not in line:
+        bad(n, f'expected "key = value", got "{line}"')
+    key, value = (p.strip() for p in line.split("=", 1))
+    if key not in allowed:
+        bad(n, f'unknown key "{key}" (allowed: {", ".join(allowed)})')
+    if key in seen:
+        bad(n, f'"{key}" is set twice (first on line {seen[key][0]})')
+    if key == "services":
+        names = [s for s in re.split(r"[,\s]+", value) if s]
+        for s in names:
+            if not name_re.match(s):
+                bad(n, f'"{s}" is not a service name (lowercase letters, digits and "-")')
+        seen[key] = (n, ",".join(dict.fromkeys(names)))
+    else:
+        if not value.isdigit() or int(value) < 5:
+            bad(n, f'ttl must be a whole number of minutes, at least 5, got "{value}"')
+        if int(value) > max_ttl:
+            bad(n, f"ttl may be at most {max_ttl} in this file; use --ttl on the command line for longer")
+        seen[key] = (n, str(int(value)))
+for key, (_, value) in seen.items():
+    print(f"{key}\t{value}")
+PY
+}
+
+cmd_init() {
+  local f="$PWD/.glovebox"
+  case "$PWD" in
+    "$GB_DIR"|"$GB_DIR"/*|"$HOME"|/) die "refusing to write $f; cd into a project folder" ;;
+  esac
+  if [ -e "$f" ] || [ -L "$f" ]; then die "$f already exists; not overwriting it"; fi
+  ensure_up
+  local rows
+  rows=$(panel_curl "$PANEL/api/services")
+  # noclobber makes the write fail if the file appears in the meantime
+  ( set -o noclobber
+    python3 -I -c 'import sys,json
+rows = json.load(sys.stdin)
+print("# Glovebox project file: what sessions started in this folder get.")
+print("#")
+print("# services  the services this project may use, separated by commas. Leave it out to get")
+print("#           every service in the panel; an empty value means none.")
+print("# ttl       ticket lifetime in minutes (5 to 240). --ttl on the command line overrides it.")
+print("#")
+print("# --services, --no-services and --ttl on the command line override this file.")
+print("# Inside the sandbox this file is read-only. Edit it from your own terminal.")
+print()
+if rows:
+    print("# Services registered in the panel when this file was written:")
+    for s in rows:
+        d = ("  " + s["description"]) if s["description"] else ""
+        print("#   {0:24} {1:9} {2}{3}".format(s["name"], s["kind"], s["where"], d))
+    print()
+    print("services = " + ", ".join(s["name"] for s in rows))
+else:
+    print("# No services are registered yet. Example:")
+    print("# services = build-box, prod-db")
+print("# ttl = 240")' <<<"$rows" > "$f" )
+  echo "glovebox: wrote $f; remove the services this project does not need" >&2
+}
+
+# ---- backup and restore ----
+GB_BACKUP_FORMAT=1
+GB_KDF_ITER=600000
+GB_VOLUMES="bao-data bao-init warpgate-data"   # agent-home is added by --with-logins
+GB_PASS=""
+GB_CFG=""
+BK_STAGE=""
+BK_PARTIAL=""
+BK_RESTART=""
+
+gb_load_cfg() { GB_CFG=$(compose --profile agent config --format json) || die "compose config failed"; }
+gb_cfg() {  # gb_cfg volume NAME | image SERVICE
+  python3 -I -c '
+import json, sys
+c = json.loads(sys.argv[1]); kind, name = sys.argv[2:4]
+print(c["volumes"][name]["name"] if kind == "volume" else c["services"][name]["image"])' "$GB_CFG" "$@"
+}
+
+# Prints the Docker name of one of this installation's volumes. Refuses anything that is not
+# named <project>_<key> and labelled as belonging to this Compose project.
+gb_vol() {
+  local key="$1" name label
+  name=$(gb_cfg volume "$key") || exit 1
+  [ "$name" = "${PROJECT}_$key" ] || die "volume $key is named $name, not ${PROJECT}_$key; refusing to touch it"
+  label=$(docker volume inspect -f '{{index .Labels "com.docker.compose.project"}}' "$name" 2>/dev/null || true)
+  [ "$label" = "$PROJECT" ] || die "volume $name does not exist or is not part of Compose project $PROJECT; run ./install.sh first"
+  echo "$name"
+}
+
+gb_wait_panel() {
+  local _
+  for _ in $(seq 1 60); do
+    curl -fs -o /dev/null -u "admin:$(envval PANEL_PASSWORD)" "$PANEL/api/services" && return 0
+    sleep 2
+  done
+  return 1
+}
+
+gb_agent_running() {
+  [ -n "$(docker ps -q --filter "label=com.docker.compose.project=$PROJECT" --filter "label=com.docker.compose.service=agent")" ]
+}
+
+gb_passphrase() {  # $1 = confirm | once; sets GB_PASS
+  GB_PASS="${GLOVEBOX_BACKUP_PASSPHRASE:-}"
+  [ -z "$GB_PASS" ] || return 0
+  local again
+  read -rsp "Passphrase: " GB_PASS </dev/tty || die "no terminal; set GLOVEBOX_BACKUP_PASSPHRASE to give the passphrase"
+  echo >&2
+  [ -n "$GB_PASS" ] || die "the passphrase is empty"
+  if [ "$1" = confirm ]; then
+    read -rsp "Again: " again </dev/tty || die "no terminal"
+    echo >&2
+    [ "$again" = "$GB_PASS" ] || die "the passphrases differ"
+  fi
+}
+
+# Checks an archive without extracting it, and prints its version marker as key=value lines.
+gb_verify_archive() {  # $1 = plain .tar.gz
+  python3 -I - "$1" "$GB_BACKUP_FORMAT" <<'PY'
+import io, re, sys, tarfile
+path, fmt = sys.argv[1], sys.argv[2]
+def fail(msg):
+    sys.exit(f"glovebox: not a usable Glovebox backup: {msg}")
+def check_names(tf, where, links=False):
+    for m in tf.getmembers():
+        parts = m.name.split("/")
+        if m.name.startswith("/") or ".." in parts:
+            fail(f"{where}: unsafe path {m.name!r}")
+        # A home folder has links (Codex keeps some under ~/.codex/tmp). They are restored
+        # inside a throwaway container, so a link cannot reach outside the volume.
+        if not (m.isfile() or m.isdir() or (links and (m.issym() or m.islnk()))):
+            fail(f"{where}: {m.name!r} is not a plain file or folder")
+try:
+    tf = tarfile.open(path, "r:gz")
+    members = {m.name: m for m in tf.getmembers()}
+except (tarfile.TarError, OSError, EOFError) as e:
+    fail(f"cannot read it as a .tar.gz ({e}); wrong passphrase or a different file?")
+check_names(tf, "archive")
+top = "glovebox-backup"
+if top + "/VERSION" not in members:
+    fail("VERSION is missing")
+info = {}
+for line in tf.extractfile(members[top + "/VERSION"]).read().decode().splitlines():
+    if "=" in line:
+        k, v = line.split("=", 1); info[k.strip()] = v.strip()
+if info.get("format") != fmt:
+    fail(f"format {info.get('format')!r}, this glovebox reads format {fmt}")
+vols = info.get("volumes", "").split()
+if not {"bao-data", "bao-init", "warpgate-data"} <= set(vols):
+    fail("the OpenBao and Warpgate volumes are not all in it")
+if not set(vols) <= {"bao-data", "bao-init", "warpgate-data", "agent-home"}:
+    fail("it lists a volume this glovebox does not know")
+need = [top + "/env"] + [f"{top}/volumes/{v}.tar" for v in vols]
+for n in need:
+    if n not in members or not members[n].isfile():
+        fail(f"{n[len(top) + 1:]} is missing")
+allowed = set(need) | {top, top + "/VERSION", top + "/volumes"}
+for n in members:
+    if n not in allowed:
+        fail(f"unexpected entry {n!r}")
+env = tf.extractfile(members[top + "/env"]).read().decode()
+for k in ("PANEL_PASSWORD", "WARPGATE_ADMIN_PASSWORD", "WARPGATE_ADMIN_TOKEN"):
+    if not re.search(rf"^{k}=.+", env, re.M):
+        fail(f"env has no {k}")
+for v in vols:
+    data = tf.extractfile(members[f"{top}/volumes/{v}.tar"]).read()
+    try:
+        inner = tarfile.open(fileobj=io.BytesIO(data))
+        check_names(inner, v, links=(v == "agent-home"))
+    except tarfile.TarError as e:
+        fail(f"{v}.tar is damaged ({e})")
+for k, v in info.items():
+    print(f"{k}={v}")
+PY
+}
+
+# Writes the version marker. $1 = volumes, $2 = yes|no (recordings)
+gb_version_file() {
+  printf 'format=%s\ncreated=%s\nproject=%s\nopenbao_image=%s\nwarpgate_image=%s\nvolumes=%s\nrecordings=%s\n' \
+    "$GB_BACKUP_FORMAT" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$PROJECT" \
+    "$(gb_cfg image openbao)" "$(gb_cfg image warpgate)" "$1" "$2"
+}
+
+# shellcheck disable=SC2329  # called by the trap
+backup_cleanup() {
+  [ -z "$BK_STAGE" ] || rm -rf "$BK_STAGE"
+  [ -z "$BK_PARTIAL" ] || rm -f "$BK_PARTIAL"
+  if [ -n "$BK_RESTART" ]; then
+    echo "glovebox: starting the services again..." >&2
+    local s
+    for s in $BK_RESTART; do compose start "$s" >/dev/null 2>&1 || echo "glovebox: could not start $s; run: glovebox up" >&2; done
+  fi
+}
+
+cmd_backup() {
+  local out="" enc=0 logins=0 recs=1
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --encrypt) enc=1; shift ;;
+      --with-logins) logins=1; shift ;;
+      --no-recordings) recs=0; shift ;;
+      -*) die "unknown option $1 (see: glovebox help)" ;;
+      *) [ -z "$out" ] || die "one backup file only"; out="$1"; shift ;;
+    esac
+  done
+  [ -f "$GB_DIR/.env" ] || die "not installed; run $GB_DIR/install.sh"
+  if [ -z "$out" ]; then
+    out="$PWD/glovebox-backup-$(date +%Y%m%d-%H%M%S).tar.gz"
+    [ "$enc" = 0 ] || out="$out.enc"
+  fi
+  [ ! -e "$out" ] || die "$out already exists"
+  [ -d "$(dirname "$out")" ] || die "no folder $(dirname "$out")"
+  [ "$enc" = 0 ] || command -v openssl >/dev/null || die "--encrypt needs openssl"
+  [ "$enc" = 0 ] || gb_passphrase confirm
+
+  umask 077
+  gb_load_cfg
+  local vols="$GB_VOLUMES" v util
+  [ "$logins" = 0 ] || vols="$vols agent-home"
+  for v in $vols; do gb_vol "$v" >/dev/null || exit 1; done
+  gb_agent_running && die "a sandbox session is running; end it first"
+  util=$(gb_cfg image openbao)
+
+  mkdir -p "$STATE_ROOT" && chmod 700 "$STATE_ROOT"
+  BK_STAGE=$(mktemp -d "$STATE_ROOT/backup.XXXXXX")
+  BK_PARTIAL="$out.part"
+  local top="$BK_STAGE/glovebox-backup"
+  mkdir -p "$top/volumes"
+  trap backup_cleanup EXIT
+
+  # Stop everything that writes to these volumes. They are started again by the trap.
+  local running s
+  running=$(compose ps --status running --services)
+  for s in panel warpgate openbao; do
+    if grep -qx "$s" <<<"$running"; then BK_RESTART="$s $BK_RESTART"; fi
+  done
+  echo "glovebox: stopping panel, Warpgate and OpenBao for a consistent copy..." >&2
+  for s in panel warpgate openbao; do
+    if grep -qx "$s" <<<"$running"; then compose stop "$s" >/dev/null 2>&1 || die "could not stop $s"; fi
+  done
+
+  local excl=() name
+  [ "$recs" = 1 ] || excl=(--exclude ./recordings)
+  for v in $vols; do
+    name=$(gb_vol "$v") || exit 1
+    echo "glovebox: copying volume $v..." >&2
+    if [ "$v" = warpgate-data ]; then
+      docker run --rm --network none --user 0 --entrypoint tar -v "$name:/v:ro" "$util" -C /v -cf - "${excl[@]}" . > "$top/volumes/$v.tar"
+    else
+      docker run --rm --network none --user 0 --entrypoint tar -v "$name:/v:ro" "$util" -C /v -cf - . > "$top/volumes/$v.tar"
+    fi
+  done
+  cp "$GB_DIR/.env" "$top/env"
+  gb_version_file "$vols" "$([ "$recs" = 1 ] && echo yes || echo no)" > "$top/VERSION"
+
+  # Everything is copied; the services can run again while the archive is packed.
+  for s in $BK_RESTART; do compose start "$s" >/dev/null 2>&1 || echo "glovebox: could not start $s; run: glovebox up" >&2; done
+  BK_RESTART=""
+  gb_wait_panel || echo "glovebox: the panel is slow to come back; see: glovebox logs panel" >&2
+
+  if [ "$enc" = 1 ]; then
+    tar -C "$BK_STAGE" -czf "$BK_STAGE/plain.tar.gz" glovebox-backup
+    gb_verify_archive "$BK_STAGE/plain.tar.gz" >/dev/null || exit 1
+    GB_PASS="$GB_PASS" openssl enc -aes-256-cbc -pbkdf2 -iter "$GB_KDF_ITER" -salt -pass env:GB_PASS \
+      -in "$BK_STAGE/plain.tar.gz" -out "$BK_PARTIAL"
+  else
+    tar -C "$BK_STAGE" -czf "$BK_PARTIAL" glovebox-backup
+    gb_verify_archive "$BK_PARTIAL" >/dev/null || exit 1
+  fi
+  chmod 600 "$BK_PARTIAL"
+  mv "$BK_PARTIAL" "$out"
+  BK_PARTIAL=""
+
+  echo "glovebox: wrote $out ($(du -h "$out" | cut -f1))" >&2
+  echo "glovebox: WARNING: this file holds every secret in recoverable form, including the OpenBao" >&2
+  echo "glovebox: unseal key and the panel and Warpgate passwords. Anyone who has it controls your services." >&2
+  if [ "$enc" = 1 ]; then
+    echo "glovebox: it is encrypted with your passphrase (AES-256-CBC, PBKDF2, $GB_KDF_ITER rounds). Without the passphrase it cannot be read." >&2
+  else
+    echo "glovebox: it is NOT encrypted. Keep it somewhere private, or make it with --encrypt." >&2
+  fi
+}
+
+# Prints a warning for each image in the running setup that is older than the one in the backup.
+gb_warn_old_images() {  # $1 = backup openbao image, $2 = backup warpgate image
+  python3 -I - "$1" "$2" "$(gb_cfg image openbao)" "$(gb_cfg image warpgate)" <<'PY'
+import re, sys
+def ver(image):
+    m = re.search(r":v?(\d+(?:\.\d+)*)", image)
+    return tuple(int(x) for x in m.group(1).split(".")) if m else None
+for label, old, new in (("OpenBao", sys.argv[1], sys.argv[3]), ("Warpgate", sys.argv[2], sys.argv[4])):
+    a, b = ver(old), ver(new)
+    if a and b and b < a:
+        print(f"glovebox: warning: this installation runs {label} {new}, older than {old} in the backup;"
+              " the data may not load. Raise the tag in compose.yaml first.", file=sys.stderr)
+PY
+}
+
+cmd_restore() {
+  local file="" yes=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --yes|-y) yes=1; shift ;;
+      -*) die "unknown option $1 (see: glovebox help)" ;;
+      *) [ -z "$file" ] || die "one backup file only"; file="$1"; shift ;;
+    esac
+  done
+  [ -n "$file" ] || die "which backup? glovebox restore FILE"
+  [ -f "$file" ] || die "no such file: $file"
+  [ -f "$GB_DIR/.env" ] || die "not installed; run $GB_DIR/install.sh first, then restore"
+
+  umask 077
+  mkdir -p "$STATE_ROOT" && chmod 700 "$STATE_ROOT"
+  BK_STAGE=$(mktemp -d "$STATE_ROOT/restore.XXXXXX")
+  trap 'rm -rf "$BK_STAGE"' EXIT
+  local plain="$file"
+  if [ "$(head -c 8 "$file")" = "Salted__" ]; then
+    command -v openssl >/dev/null || die "the backup is encrypted and openssl is missing"
+    gb_passphrase once
+    plain="$BK_STAGE/plain.tar.gz"
+    GB_PASS="$GB_PASS" openssl enc -d -aes-256-cbc -pbkdf2 -iter "$GB_KDF_ITER" -pass env:GB_PASS \
+      -in "$file" -out "$plain" 2>/dev/null || die "could not decrypt $file; wrong passphrase? Nothing was changed."
+  fi
+  local info
+  info=$(gb_verify_archive "$plain") || { echo "glovebox: nothing was changed." >&2; exit 1; }
+  local created project vols recs bk_bao bk_wg
+  created=$(sed -n 's/^created=//p' <<<"$info"); project=$(sed -n 's/^project=//p' <<<"$info")
+  vols=$(sed -n 's/^volumes=//p' <<<"$info"); recs=$(sed -n 's/^recordings=//p' <<<"$info")
+  bk_bao=$(sed -n 's/^openbao_image=//p' <<<"$info"); bk_wg=$(sed -n 's/^warpgate_image=//p' <<<"$info")
+
+  gb_load_cfg
+  local v
+  for v in $vols; do gb_vol "$v" >/dev/null || exit 1; done
+  gb_agent_running && die "a sandbox session is running; end it first"
+  gb_warn_old_images "$bk_bao" "$bk_wg"
+
+  echo "glovebox: backup made $created from project $project: volumes $vols (recordings: $recs)" >&2
+  echo "glovebox: restoring replaces ALL services and secrets of project $PROJECT with the ones in it." >&2
+  if [ "$yes" = 0 ]; then
+    local ans
+    read -rp "Type yes to replace them: " ans </dev/tty || die "no terminal; pass --yes to confirm"
+    [ "$ans" = yes ] || die "not confirmed; nothing was changed"
+  fi
+
+  tar -xzf "$plain" -C "$BK_STAGE"
+  local top="$BK_STAGE/glovebox-backup" util name
+  util=$(gb_cfg image openbao)
+  echo "glovebox: stopping the services..." >&2
+  compose stop >/dev/null 2>&1 || die "could not stop the services"
+  cp -p "$GB_DIR/.env" "$GB_DIR/.env.before-restore"
+  chmod 600 "$GB_DIR/.env.before-restore"
+  echo "glovebox: if this fails midway, run it again with the same file; the old .env is in .env.before-restore" >&2
+  for v in $vols; do
+    name=$(gb_vol "$v") || exit 1
+    echo "glovebox: restoring volume $v..." >&2
+    docker run --rm --network none --user 0 --entrypoint sh -i -v "$name:/v" "$util" \
+      -c 'find /v -mindepth 1 -maxdepth 1 -exec rm -rf {} + && tar -C /v -xpf -' < "$top/volumes/$v.tar"
+  done
+  # Keep this copy's project name and ports; take everything else (the passwords) from the backup.
+  python3 -I - "$top/env" "$GB_DIR/.env.before-restore" > "$GB_DIR/.env.new" <<'PY'
+import sys
+keep = ("COMPOSE_PROJECT_NAME", "GLOVEBOX_PANEL_PORT", "GLOVEBOX_WARPGATE_PORT")
+lines = [l for l in open(sys.argv[1]).read().splitlines() if l.split("=", 1)[0] not in keep]
+lines += [l for l in open(sys.argv[2]).read().splitlines() if l.split("=", 1)[0] in keep]
+print("\n".join(lines))
+PY
+  mv "$GB_DIR/.env.new" "$GB_DIR/.env"
+
+  echo "glovebox: starting the services..." >&2
+  compose up -d >/dev/null 2>&1 || die "could not start the services; see: glovebox logs"
+  gb_wait_panel || die "the panel did not come up; see: glovebox logs panel"
+  # Tickets that were open when the backup was made come back with the database; cancel them.
+  local csrf
+  csrf=$(panel_curl "$PANEL/sessions" | sed -n 's/.*name="csrf" value="\([^"]*\)".*/\1/p' | head -n1)
+  [ -z "$csrf" ] || panel_curl -o /dev/null -H "Origin: $PANEL" --data-urlencode "csrf=$csrf" "$PANEL/revoke-all" || true
+  local n
+  n=$(panel_curl "$PANEL/api/services" | python3 -c 'import sys,json; print(len(json.load(sys.stdin)))')
+  echo "glovebox: restored; the panel is up with $n service(s)." >&2
+  echo "glovebox: the panel and Warpgate passwords are now the ones from the backup (see: glovebox panel)." >&2
+}
+
 case "${1:-help}" in
   run) shift; cmd_run "$@" ;;
-  claude|codex|--services|--no-services|--ttl|--workdir) cmd_run "$@" ;;
+  claude|codex|--services|--no-services|--ttl|--workdir|--allow|--i-understand-the-risk) cmd_run "$@" ;;
   list) cmd_list ;;
   panel) cmd_panel ;;
   up) compose up -d ;;
@@ -149,16 +813,25 @@ case "${1:-help}" in
     [ -f "$GB_DIR/demo/id_demo" ] || ssh-keygen -q -t ed25519 -N '' -C glovebox-demo -f "$GB_DIR/demo/id_demo"
     compose --profile demo up -d 2>&1 | { grep -vE '^ *(Container|Network|Volume) ' || true; }
     cat <<MSG
-Demo servers are running. Add them in the panel (http://127.0.0.1:8090 -> Add service):
+Demo servers are running. Add them in the panel ($PANEL -> Add service):
   demo-ssh      SSH         host demo-ssh      port 2222  user demo    password demo-ssh-S3cret
   demo-ssh-key  SSH (key)   host demo-ssh-key  port 2222  user deploy  private key: contents of $GB_DIR/demo/id_demo
   demo-pg       PostgreSQL  host demo-pg       port 5432  user app     database app  TLS Disabled  password demo-pg-S3cret
+  demo-github   GitHub      GitHub address http://demo-github  token demo-github-T0ken
+                (a fake GitHub with one repository; in the sandbox: git clone https://github.com/demo/repo.git)
 MSG
     ;;
-  down) compose --profile demo down ;;
+  down) session_egress_sweep all; compose --profile demo down ;;
+  reload)
+    ensure_up
+    compose restart egress >/dev/null 2>&1 || die "could not restart the proxy; see: glovebox logs egress"
+    echo "glovebox: proxy restarted with the current egress/allowlist.txt. Profiles are read at the start of each --allow session." ;;
   status) compose ps ;;
   logs) shift; compose logs --tail 100 "$@" ;;
   update) compose --profile agent build --pull --no-cache agent ;;
-  help|-h|--help) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//' ;;
+  init) cmd_init ;;
+  backup) shift; cmd_backup "$@" ;;
+  restore) shift; cmd_restore "$@" ;;
+  help|-h|--help) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//' ;;
   *) die "unknown command $1 (see: glovebox help)" ;;
 esac

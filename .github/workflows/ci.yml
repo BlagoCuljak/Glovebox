@@ -53,6 +53,10 @@ jobs:
         run: ./install.sh
       - name: End-to-end and hostile-agent test
         run: tests/e2e.sh
+      - name: Project file, backup and restore
+        run: tests/cli.sh
+      - name: Per-session allowlists (glovebox --allow)
+        run: tests/allowlist.sh
       - name: Panel in a browser
         run: |
           pip install --quiet playwright

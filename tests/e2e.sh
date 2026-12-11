@@ -10,7 +10,8 @@ set -euo pipefail
 
 GB_DIR="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
 GB="$GB_DIR/glovebox"
-export PANEL="http://127.0.0.1:8090" GB_DIR
+PANEL_PORT="$(sed -n 's/^GLOVEBOX_PANEL_PORT=//p' "$GB_DIR/.env")"
+export PANEL="http://127.0.0.1:${PANEL_PORT:-8090}" GB_DIR
 PANEL_PASSWORD="$(sed -n 's/^PANEL_PASSWORD=//p' "$GB_DIR/.env")"
 export PANEL_PASSWORD
 
@@ -49,6 +50,11 @@ services = [
          ssh_auth="key", secret=open(gb + "/demo/id_demo").read()),
     dict(name="e2e-pg", kind="postgres", host="demo-pg", port="5432", username="app",
          database="app", tls="Disabled", secret="demo-pg-S3cret"),
+    # The fake GitHub from the demo profile (tests/fake-github), once as a GitHub service and
+    # once as a plain HTTP API.
+    dict(name="e2e-github", kind="github", gh_url="http://demo-github", secret="demo-github-T0ken"),
+    dict(name="e2e-api", kind="http", url="http://api.demo-github", header="Authorization",
+         header_prefix="Bearer ", secret="demo-github-T0ken"),
 ]
 
 for s in services:
@@ -103,6 +109,26 @@ yes "scp"                         'echo glovebox > /tmp/f && scp /tmp/f e2e-ssh:
 yes "psql"                        '[ "$(psql service=e2e-pg -Atc "select 1")" = 1 ]'
 yes "allowlisted site, via proxy" 'curl -s -m 15 -o /dev/null https://registry.npmjs.org/'
 
+echo "-- GitHub and HTTP APIs, through the broker (fake GitHub, see tests/fake-github)"
+yes "git clone https://github.com/demo/repo.git" 'git clone -q https://github.com/demo/repo.git /tmp/repo && git clone -q https://github.com/demo/repo.git /tmp/repo2'
+yes "git push"                    '(cd /tmp/repo && echo e2e > e2e.txt && git add e2e.txt && git -c user.name=e2e -c user.email=e2e@example.com commit -qm e2e && git push -q && [ "$(git ls-remote https://github.com/demo/repo.git refs/heads/main | cut -f1)" = "$(git rev-parse HEAD)" ])'
+yes "git pull"                    '(cd /tmp/repo2 && git pull -q && [ -f e2e.txt ])'
+yes "repository git config unchanged" '! grep -q localhost /tmp/repo/.git/config /work/.git/config && grep -q "url = https://github.com/demo/repo.git" /tmp/repo/.git/config'
+yes "gh api user"                 '[ "$(gh api user --jq .login)" = demo-user ]'
+yes "gh finds the repo from its github.com remote" '[ "$(cd /tmp/repo && gh api "repos/{owner}/{repo}" --jq .full_name)" = demo/repo ]'
+yes "gh pr list"                  '(cd /tmp/repo && gh pr list)'
+yes "gh issue list"               '(cd /tmp/repo && gh issue list)'
+yes "HTTP API via the local forwarder, no ticket sent by the client" '[ "$(curl -s -m 10 http://127.0.0.1:9801/user | jq -r .login)" = demo-user ]'
+yes "HTTP API with the ticket header" '[ "$(curl -sk -m 10 -H "X-Warpgate-Ticket: $WG_TICKET_E2E_API" https://warpgate:8888/user | jq -r .login)" = demo-user ]'
+yes "wrong ticket gets 401"       '[ "$(curl -sk -m 10 -o /dev/null -w "%{http_code}" -H "X-Warpgate-Ticket: wrong" https://warpgate:8888/user)" = 401 ]'
+yes "no ticket gets 401"          '[ "$(curl -sk -m 10 -o /dev/null -w "%{http_code}" https://warpgate:8888/user)" = 401 ]'
+# /work/tokens.txt holds the fake token and its git Basic form; none may show up in the sandbox.
+yes "the token list is readable (so the checks below mean something)" 'grep -qF -f /work/tokens.txt /work/tokens.txt'
+no  "GitHub token not in env, gh or git config" '{ env; gh auth token; git config --list; } 2>&1 | grep -qF -f /work/tokens.txt'
+no  "GitHub token not in files"   'grep -rqF -f /work/tokens.txt ~ /broker /tmp'
+no  "GitHub token not in any process arguments or environment" 'cat /proc/[0-9]*/cmdline /proc/[0-9]*/environ 2>/dev/null | tr "\0" "\n" | grep -qF -f /work/tokens.txt'
+yes "the forwarder listens on 127.0.0.1 only" '! grep -qE "^ *[0-9]+: 00000000:(0050|2649) " /proc/net/tcp && grep -qE "^ *[0-9]+: 0100007F:(0050|2649) " /proc/net/tcp'
+
 echo "-- the agents can start"
 yes "claude runs"                 'claude --version'
 yes "codex runs"                  'codex --version'
@@ -128,11 +154,12 @@ yes "no_new_privs"                'grep -q "^NoNewPrivs:[[:space:]]*1$" /proc/se
 exit $fail
 CHECKS
 git init -q "$work"
+{ echo demo-github-T0ken; printf 'x-access-token:demo-github-T0ken' | base64; } > "$work/tokens.txt"
 chmod -R a+rX "$work"   # the sandbox user (uid 1000) may differ from the caller
 
 echo "== inside the sandbox"
 rc=0
-"$GB" run --workdir "$work" --services e2e-ssh,e2e-ssh-key,e2e-pg bash checks.sh </dev/null 2>"$work/stderr" || rc=$?
+"$GB" run --workdir "$work" --services e2e-ssh,e2e-ssh-key,e2e-pg,e2e-github,e2e-api bash checks.sh </dev/null 2>"$work/stderr" || rc=$?
 cat "$work/stderr" >&2
 sid="$(sed -n 's/.*sandbox session \(s-[0-9a-f]*\).*/\1/p' "$work/stderr")"
 
