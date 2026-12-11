@@ -1,0 +1,15 @@
+# One domain per line. A leading dot also matches subdomains.
+# Each entry is a possible exfiltration path: keep it short.
+# Claude Code
+api.anthropic.com
+claude.ai
+console.anthropic.com
+statsig.anthropic.com
+# Codex (OpenAI)
+api.openai.com
+chatgpt.com
+auth.openai.com
+# Package registries (read-only use; remove what you don't need)
+registry.npmjs.org
+pypi.org
+files.pythonhosted.org

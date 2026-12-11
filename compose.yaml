@@ -1,0 +1,148 @@
+name: glovebox
+
+# Networks
+#  backend  : OpenBao <-> Warpgate <-> panel. No internet, agent never attached.
+#  agentnet : agent sandbox <-> Warpgate listeners + egress proxy. No internet.
+#  outside  : Warpgate + egress proxy reach real targets / internet.
+networks:
+  backend:
+    internal: true
+  agentnet:
+    internal: true
+  outside: {}
+  panelui: {}     # only so Docker can publish the panel on 127.0.0.1
+
+volumes:
+  bao-data: {}
+  bao-init: {}
+  warpgate-data: {}
+  agent-home: {}
+
+services:
+  openbao:
+    image: openbao/openbao:2.7.3
+    command: ["server"]
+    volumes:
+      - ./openbao/bao.hcl:/openbao/config/bao.hcl:ro
+      - bao-data:/openbao/file
+    networks: [backend]
+    cap_add: [IPC_LOCK]
+    restart: unless-stopped
+
+  warpgate-init:
+    image: ghcr.io/warp-tech/warpgate:0.32.0
+    command:
+      - unattended-setup
+      - --data-path=/data
+      - --http-port=8888
+      - --ssh-port=2222
+      - --postgres-port=55432
+      - --record-sessions
+      - --if-config-exists=skip
+    environment:
+      WARPGATE_ADMIN_PASSWORD: ${WARPGATE_ADMIN_PASSWORD:?set in .env}
+      WARPGATE_PEER_ADDRESS: 127.0.0.1
+    volumes:
+      - warpgate-data:/data
+    network_mode: none
+    restart: "no"
+
+  warpgate:
+    image: ghcr.io/warp-tech/warpgate:0.32.0
+    command: ["run", "--enable-admin-token"]
+    environment:
+      WARPGATE_ADMIN_TOKEN: ${WARPGATE_ADMIN_TOKEN:?set in .env}
+      WARPGATE_PEER_ADDRESS: warpgate
+    volumes:
+      - warpgate-data:/data
+    depends_on:
+      warpgate-init:
+        condition: service_completed_successfully
+    networks:
+      backend: {}
+      agentnet:
+        aliases: [warpgate]
+      outside: {}
+    ports:
+      - "127.0.0.1:8888:8888"   # admin UI for the human, localhost only
+    restart: unless-stopped
+
+  panel:
+    build: ./panel
+    environment:
+      WARPGATE_ADMIN_TOKEN: ${WARPGATE_ADMIN_TOKEN}
+      PANEL_PASSWORD: ${PANEL_PASSWORD:?set in .env}
+    volumes:
+      - bao-init:/state            # OpenBao unseal key + root token (see README)
+    depends_on: [openbao, warpgate]
+    networks: [backend, panelui]
+    ports:
+      - "127.0.0.1:8090:8090"     # the web UI, localhost only
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+
+  egress:
+    image: ubuntu/squid:latest
+    volumes:
+      - ./egress/squid.conf:/etc/squid/squid.conf:ro
+      - ./egress/allowlist.txt:/etc/squid/allowlist.txt:ro
+    networks:
+      agentnet:
+        aliases: [egress]
+      outside: {}
+    restart: unless-stopped
+
+  # ---- the AI agent sandbox; started by `glovebox run` / `sandbox`, never by `up` ----
+  agent:
+    profiles: [agent]
+    build: ./agent
+    image: glovebox-agent
+    networks: [agentnet]           # only Warpgate + egress proxy are reachable
+    environment:
+      HTTPS_PROXY: http://egress:3128
+      HTTP_PROXY: http://egress:3128
+      NO_PROXY: warpgate
+      NODE_USE_ENV_PROXY: "1"
+    volumes:
+      - ${AGENTBOX_WORKDIR:-./.nowork}:/work
+      - ${AGENTBOX_SESSION:-./.nosession}:/broker:ro
+      - agent-home:/home/agent
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 512
+    mem_limit: 4g
+    stdin_open: true
+    tty: true
+
+  # ---- demo targets (docker compose --profile demo up -d) ----
+  demo-ssh:
+    profiles: [demo]
+    image: lscr.io/linuxserver/openssh-server:latest
+    environment:
+      USER_NAME: demo
+      USER_PASSWORD: ${DEMO_SSH_PASSWORD:-demo-ssh-S3cret}
+      PASSWORD_ACCESS: "true"
+    networks: [outside]
+
+  demo-ssh-key:                    # key-only login, password auth disabled
+    profiles: [demo]
+    image: lscr.io/linuxserver/openssh-server:latest
+    environment:
+      USER_NAME: deploy
+      PUBLIC_KEY_FILE: /demo/id_demo.pub
+      PASSWORD_ACCESS: "false"
+    volumes:
+      - ./demo/id_demo.pub:/demo/id_demo.pub:ro
+    networks: [outside]
+
+  demo-pg:
+    profiles: [demo]
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: ${DEMO_PG_PASSWORD:-demo-pg-S3cret}
+      POSTGRES_DB: app
+    networks: [outside]
