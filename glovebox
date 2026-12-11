@@ -87,7 +87,9 @@ cmd_run() {
   resp=$(panel_curl -H 'Content-Type: application/json' -d "$body" "$PANEL/api/sessions")
   sid=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["session"])' "$resp")
   sess="$STATE_ROOT/$sid"
-  mkdir -p "$sess" && chmod 700 "$STATE_ROOT" "$sess"
+  # The parent keeps other users on this machine out. The session folder itself must be
+  # readable by the sandbox user (uid 1000), which is not always your uid.
+  mkdir -p "$sess" && chmod 700 "$STATE_ROOT" && chmod 755 "$sess"
   # shellcheck disable=SC2064
   trap "panel_curl -X DELETE '$PANEL/api/sessions/$sid' >/dev/null 2>&1 || echo 'glovebox: could not revoke $sid; revoke it in the panel' >&2; rm -rf '$sess'" EXIT
 
