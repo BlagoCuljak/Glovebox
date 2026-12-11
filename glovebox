@@ -147,7 +147,7 @@ case "${1:-help}" in
   demo)
     mkdir -p "$GB_DIR/demo"
     [ -f "$GB_DIR/demo/id_demo" ] || ssh-keygen -q -t ed25519 -N '' -C glovebox-demo -f "$GB_DIR/demo/id_demo"
-    compose --profile demo up -d 2>&1 | grep -vE '^ *(Container|Network|Volume) ' || true
+    compose --profile demo up -d 2>&1 | { grep -vE '^ *(Container|Network|Volume) ' || true; }
     cat <<MSG
 Demo servers are running. Add them in the panel (http://127.0.0.1:8090 -> Add service):
   demo-ssh      SSH         host demo-ssh      port 2222  user demo    password demo-ssh-S3cret

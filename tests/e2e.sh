@@ -85,7 +85,12 @@ cleanup() { panel delete || true; rm -rf "$work"; }
 trap cleanup EXIT
 
 echo "== demo servers and services"
-"$GB" demo >/dev/null
+for try in 1 2 3; do   # image pulls fail now and then
+  "$GB" demo >"$work/demo.log" 2>&1 && break
+  cat "$work/demo.log" >&2
+  [ "$try" = 3 ] && { echo "demo servers did not start" >&2; exit 1; }
+  sleep 10
+done
 panel add
 
 # The checks below run inside the sandbox. `yes` must succeed, `no` must fail.
