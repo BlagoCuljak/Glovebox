@@ -55,7 +55,7 @@ services:
   # (data/warpgate.yaml): it changes only the `enable:` line of those two sections, or adds a
   # section that is missing. Everything else in the file stays as it is.
   warpgate-listeners:
-    image: busybox:1.37
+    image: busybox:1.38
     command:
       - sh
       - -ec
