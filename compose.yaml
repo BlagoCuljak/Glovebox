@@ -202,7 +202,7 @@ services:
 
   demo-mysql:
     profiles: [demo]
-    image: mariadb:11.8
+    image: mariadb:13.1
     environment:
       MARIADB_USER: app
       MARIADB_PASSWORD: ${DEMO_MYSQL_PASSWORD:-demo-mysql-S3cret}
