@@ -183,7 +183,7 @@ services:
 
   demo-pg:
     profiles: [demo]
-    image: postgres:17-alpine
+    image: postgres:19-alpine
     environment:
       POSTGRES_USER: app
       POSTGRES_PASSWORD: ${DEMO_PG_PASSWORD:-demo-pg-S3cret}
