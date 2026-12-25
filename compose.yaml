@@ -21,7 +21,7 @@ volumes:
 
 services:
   openbao:
-    image: openbao/openbao:2.7.3
+    image: openbao/openbao:2.7.4
     command: ["server"]
     volumes:
       - ./openbao/bao.hcl:/openbao/config/bao.hcl:ro
