@@ -214,7 +214,7 @@ services:
   # privileged mode. Answers on https://demo-k8s:6443 with a self-signed certificate.
   demo-k8s:
     profiles: [demo]
-    image: rancher/k3s:v1.37.3-k3s1
+    image: rancher/k3s:v1.37.4-k3s1
     command:
       - server
       - --disable-agent
